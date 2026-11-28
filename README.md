@@ -1,6 +1,6 @@
-# CipherChat — End-to-End Encrypted CLI Messenger
+# CipherChat `v1.2.0` — End-to-End Encrypted CLI Messenger
 
-Aplikasi chat terminal bergaya **WhatsApp versi CLI** berbasis Python dengan enkripsi **Signal-style Double Ratchet (DM)** & **Sender Keys (Grup E2EE)**, **Zero-Knowledge TLS 1.3 Relay**, **Argon2id Encrypted Local Vault**, serta proteksi **1 Device = 1 Akun**.
+Aplikasi chat terminal bergaya **WhatsApp versi CLI** berbasis Python dengan enkripsi **Signal-style Double Ratchet (DM)** & **Sender Keys (Grup E2EE)**, **Zero-Knowledge TLS 1.3 Relay**, **Argon2id Encrypted Local Vault**, **1 Device = 1 Akun**, serta **notifikasi & auto-update 1 perintah**.
 
 ---
 
@@ -89,7 +89,13 @@ cd CLI_CHAT_ENC-MATH
 | `/status` | Inspeksi live Double Ratchet / Sender Keys & TLS 1.3 pin |
 | `/ephemeral` | Toggle mode RAM-only (history tidak disimpan ke disk) |
 | `/wipe` | Hapus history chat lokal untuk DM/grup aktif |
+| `/version` | Cek versi aplikasi & cek update terbaru dari GitHub |
+| `/update` | Tarik update terbaru otomatis (`git pull --ff-only` + sync dependency) |
 | `/help` / `/quit` | Bantuan / keluar dengan aman (`Ctrl+Q`) |
+
+**Update Otomatis & Versi:**
+- Setiap kali buka aplikasi, CipherChat otomatis mengecek versi terbaru di GitHub (non-blocking) dan menampilkan notifikasi jika ada update baru.
+- Untuk update, cukup pilih menu **`[3] Update`** saat login, ketik **`/update`** di dalam TUI, atau jalankan `./chat.sh --update` / `.\chat.ps1 --update` (cek versi: `--version`). File `vaults/` & akun lokal aman tidak tersentuh.
 
 *(Tambahkan `--ephemeral` saat menjalankan launcher, mis. `./chat.sh --ephemeral`, untuk langsung masuk mode RAM-only tanpa jejak disk.)*
 

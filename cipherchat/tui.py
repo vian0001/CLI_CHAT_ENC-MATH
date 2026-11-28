@@ -13,8 +13,10 @@ from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.widgets import Footer, Input, Label, ListItem, ListView, RichLog, Static
 
+from . import __version__
 from .client_core import CipherChatClient, ClientError, SecurityAlertError
 from .crypto import format_fingerprint, short_safety_number
+from .updater import check_for_updates, run_self_update
 
 
 class IncomingChatEvent(Message):
@@ -71,7 +73,7 @@ class ChatListItem(ListItem):
 class CipherChatTUI(App[None]):
     """Split-pane WhatsApp-like encrypted CLI chat with 1-on-1 DM and E2EE Groups."""
 
-    TITLE = "CipherChat — E2EE Terminal Messenger"
+    TITLE = f"CipherChat v{__version__} — E2EE Terminal Messenger"
     BINDINGS = [
         Binding("ctrl+q", "quit_app", "Quit"),
         Binding("ctrl+u", "list_users", "Users"),
@@ -166,6 +168,7 @@ class CipherChatTUI(App[None]):
         self.active_chat: str | None = None  # "peer" for DM, "#group_id" for Group
         self.unread: dict[str, int] = {}
         self._chat_order: list[str] = []
+        self._available_update: str | None = None
 
     @property
     def active_peer(self) -> str | None:
@@ -218,7 +221,7 @@ class CipherChatTUI(App[None]):
         self._refresh_contacts()
         log = self.query_one("#chat-log", RichLog)
         log.write(
-            f"[bold #00a884]CipherChat terhubung[/] sebagai [bold]@{escape(self.client.vault.username)}[/] "
+            f"[bold #00a884]CipherChat v{escape(__version__)} terhubung[/] sebagai [bold]@{escape(self.client.vault.username)}[/] "
             f"via [cyan]{escape(self.client.connected_tls_version)}[/] "
             f"(pin [dim]{self.client.connected_tls_fingerprint[:16]}...[/])."
         )
@@ -230,6 +233,19 @@ class CipherChatTUI(App[None]):
         )
         self.query_one("#chat-input", Input).focus()
         self.run_worker(self._sync_startup(), exclusive=False)
+        self.run_worker(self._check_update_startup(), exclusive=False)
+
+    async def _check_update_startup(self) -> None:
+        res = await check_for_updates(timeout=3.0)
+        if res.update_available and res.remote_version and self.is_running:
+            self._available_update = res.remote_version
+            self._refresh_profile()
+            log = self.query_one("#chat-log", RichLog)
+            log.write(
+                f"[bold black on #f59e0b] UPDATE TERSEDIA [/] "
+                f"[bold #fbbf24]CipherChat v{escape(res.remote_version)}[/] "
+                f"[dim](kamu pakai v{escape(__version__)}) — ketik [bold]/update[/] untuk memperbarui otomatis.[/]"
+            )
 
     async def _sync_startup(self) -> None:
         try:
@@ -246,8 +262,13 @@ class CipherChatTUI(App[None]):
 
     def _profile_markup(self) -> str:
         mode = "[bold #f59e0b]RAM-ONLY[/]" if self.client.vault.ephemeral else "[bold #00a884]VAULT[/]"
+        upd = (
+            f" [bold black on #f59e0b] ↑v{escape(self._available_update)} [/]"
+            if self._available_update
+            else f" [dim]v{escape(__version__)}[/]"
+        )
         return (
-            f"[bold #e9edef]@{escape(self.client.vault.username)}[/]\n"
+            f"[bold #e9edef]@{escape(self.client.vault.username)}[/]{upd}\n"
             f"[dim]{escape(self.client.endpoint)}[/] • {mode}"
         )
 
@@ -650,6 +671,8 @@ class CipherChatTUI(App[None]):
                 "  [bold]/status[/]               Inspect Double Ratchet / Sender Keys & TLS pin\n"
                 "  [bold]/ephemeral[/]            Toggle mode RAM-only (tanpa simpan disk)\n"
                 "  [bold]/wipe[/]                 Hapus history lokal chat/grup aktif\n"
+                "  [bold]/version[/]              Cek versi aplikasi & cek update terbaru\n"
+                "  [bold]/update[/]               Auto-update CipherChat dari GitHub\n"
                 "  [bold]/quit[/]                 Keluar dengan aman"
             )
             return
@@ -714,6 +737,12 @@ class CipherChatTUI(App[None]):
             tls_fp = format_fingerprint(self.client.connected_tls_fingerprint)[:35] + "..."
             lines = [
                 "[bold #38bdf8]── Live Crypto & Transport Status ──[/]",
+                f"  Version      : v{escape(__version__)}"
+                + (
+                    f" [bold #fbbf24](update v{escape(self._available_update)} tersedia!)[/]"
+                    if self._available_update
+                    else " [dim](latest)[/]"
+                ),
                 f"  Account      : @{escape(self.client.vault.username)}",
                 f"  Transport    : {escape(self.client.connected_tls_version)} (Pin: {tls_fp})",
                 f"  Vault Mode   : {'EPHEMERAL (RAM-only history)' if self.client.vault.ephemeral else 'Argon2id + ChaCha20-Poly1305'}",
@@ -739,6 +768,33 @@ class CipherChatTUI(App[None]):
                         ]
                     )
             log.write("\n".join(lines))
+            return
+
+        if cmd == "/version":
+            log.write(f"[bold #38bdf8]CipherChat v{escape(__version__)}[/] — mengecek update ke GitHub...")
+            res = await check_for_updates(timeout=4.0)
+            if res.error:
+                log.write(f"[#f59e0b]Tidak bisa cek update: {escape(res.error)}[/]")
+            elif res.update_available and res.remote_version:
+                self._available_update = res.remote_version
+                self._refresh_profile()
+                log.write(
+                    f"[bold #fbbf24]⬆ Versi baru tersedia: v{escape(res.remote_version)}[/] "
+                    f"(sekarang v{escape(__version__)}). Ketik [bold]/update[/] untuk update otomatis."
+                )
+            else:
+                log.write(f"[bold #00a884]✓ Sudah di versi terbaru (v{escape(res.remote_version or __version__)}).[/]")
+            return
+
+        if cmd == "/update":
+            log.write("[bold #38bdf8]Menarik versi terbaru dari GitHub (`git pull --ff-only`)...[/]")
+            ok, msg = await run_self_update()
+            if ok:
+                self._available_update = None
+                self._refresh_profile()
+                log.write(f"[bold #00a884]✓ {escape(msg)}[/]")
+            else:
+                log.write(f"[bold #fb7185]✗ {escape(msg)}[/]")
             return
 
         if cmd == "/ephemeral":

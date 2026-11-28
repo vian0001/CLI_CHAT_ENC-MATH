@@ -10,6 +10,7 @@ import os
 import sys
 from pathlib import Path
 
+from cipherchat import __version__
 from cipherchat.client_core import (
     CipherChatClient,
     ClientError,
@@ -19,6 +20,7 @@ from cipherchat.client_core import (
 from cipherchat.crypto import format_fingerprint
 from cipherchat.protocol import ProtocolError, normalize_invite_code, normalize_username
 from cipherchat.tui import CipherChatTUI
+from cipherchat.updater import check_for_updates, run_self_update
 from cipherchat.vault import LocalVault, VaultError
 
 DEFAULT_RELAY_HOST = "node.bimxyz.my.id"
@@ -70,6 +72,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Mode RAM-only: jangan simpan history chat ke disk",
     )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="Tarik versi terbaru CipherChat dari GitHub lalu keluar",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"CipherChat v{__version__}",
+    )
     args = parser.parse_args()
     if (
         (args.host != default_host or args.port != default_port)
@@ -112,11 +124,24 @@ async def _connect_and_auth(
 
 
 async def run_wizard(args: argparse.Namespace) -> None:
+    if args.update:
+        print(f"[UPDATE] Mengecek & menarik update CipherChat (sekarang v{__version__})...")
+        ok, msg = await run_self_update()
+        print(f"[{'OK' if ok else 'ERROR'}] {msg}")
+        return
+
+    update_info = await check_for_updates(timeout=2.5)
+
     print("=" * 64)
-    print("  CIPHERCHAT — E2EE CLI MESSENGER (DM + Encrypted Group Chat)")
+    print(f"  CIPHERCHAT v{__version__} — E2EE CLI MESSENGER (DM + Encrypted Group)")
     print("=" * 64)
     print(f"  Relay Target : tls://{args.host}:{args.port}")
     print(f"  History Mode : {'EPHEMERAL (RAM-only)' if args.ephemeral else 'Argon2id Encrypted Vault'}")
+    if update_info.update_available and update_info.remote_version:
+        print(
+            f"  [!] UPDATE   : Tersedia v{update_info.remote_version} "
+            f"(sekarang v{__version__}) — pilih [3] untuk update!"
+        )
 
     existing = _list_local_vaults(args.vault_dir)
     if existing:
@@ -127,9 +152,20 @@ async def run_wizard(args: argparse.Namespace) -> None:
         print("  [2] Register (TERKUNCI — device ini sudah memiliki akun)")
     else:
         print("  [2] Register (daftar akun baru — limit 1x per device)")
+    upd_tag = (
+        f"BARU v{update_info.remote_version}!"
+        if update_info.update_available and update_info.remote_version
+        else f"cek/tarik update terbaru (v{__version__})"
+    )
+    print(f"  [3] Update   ({upd_tag})")
     print("-" * 64)
 
-    choice = input("Pilih [1/2]: ").strip()
+    choice = input("Pilih [1/2/3]: ").strip()
+    if choice == "3":
+        print("[UPDATE] Menarik versi terbaru dari GitHub...")
+        ok, msg = await run_self_update()
+        print(f"[{'OK' if ok else 'ERROR'}] {msg}")
+        return
     if choice not in ("1", "2"):
         print("[!] Pilihan tidak valid.")
         return
