@@ -17,6 +17,11 @@ from cipherchat.tui import CipherChatTUI
 from cipherchat.vault import LocalVault, VaultError
 
 
+DEFAULT_RELAY_HOST = "node.bimxyz.my.id"
+DEFAULT_RELAY_PORT = 3051
+DEFAULT_RELAY_TLS_PIN = "2c974736a6e2d0ed5df9381d70fe2658c56f62ce6f78de8a14e252eca96dabbf"
+
+
 def _load_default_config() -> dict:
     cfg_path = Path(__file__).resolve().parent / "client_config.json"
     if cfg_path.exists():
@@ -31,9 +36,17 @@ def _load_default_config() -> dict:
 
 def parse_args() -> argparse.Namespace:
     cfg = _load_default_config()
-    default_host = os.environ.get("CIPHERCHAT_HOST") or str(cfg.get("host", "127.0.0.1"))
-    default_port = int(os.environ.get("CIPHERCHAT_PORT") or cfg.get("port", 8443))
-    default_pin = os.environ.get("CIPHERCHAT_TLS_PIN") or cfg.get("tls_pin")
+    default_host = os.environ.get("CIPHERCHAT_HOST") or str(cfg.get("host", DEFAULT_RELAY_HOST))
+    default_port = int(os.environ.get("CIPHERCHAT_PORT") or cfg.get("port", DEFAULT_RELAY_PORT))
+    # Only apply embedded default TLS pin when connecting to the built-in default relay
+    if "CIPHERCHAT_TLS_PIN" in os.environ:
+        default_pin = os.environ["CIPHERCHAT_TLS_PIN"] or None
+    elif "tls_pin" in cfg:
+        default_pin = cfg["tls_pin"]
+    elif default_host == DEFAULT_RELAY_HOST and default_port == DEFAULT_RELAY_PORT:
+        default_pin = DEFAULT_RELAY_TLS_PIN
+    else:
+        default_pin = None
 
     parser = argparse.ArgumentParser(description="CipherChat — E2EE CLI Messenger")
     parser.add_argument("--host", default=default_host, help=f"Relay host (default: {default_host})")
@@ -54,7 +67,15 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Mode RAM-only: jangan simpan history chat ke disk",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    # If user explicitly overrode --host or --port via CLI without passing --tls-pin, don't force default relay's pin
+    if (
+        (args.host != default_host or args.port != default_port)
+        and args.tls_pin == default_pin
+        and "--tls-pin" not in sys.argv
+    ):
+        args.tls_pin = None
+    return args
 
 
 def _list_local_vaults(vault_dir: Path) -> list[str]:

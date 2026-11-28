@@ -1,6 +1,6 @@
 # CipherChat — End-to-End Encrypted CLI Messenger
 
-Aplikasi chat terminal bergaya **WhatsApp versi CLI** berbasis Python dengan enkripsi **Signal-style Double Ratchet E2EE**, **Zero-Knowledge TLS 1.3 Relay** (tersedia versi Python `asyncio` & Node.js 22+/26 tanpa dependency), **Argon2id Encrypted Local Vault**, serta proteksi **1 Device = 1 Akun + Single-Use Invite Code**.
+Aplikasi chat terminal bergaya **WhatsApp versi CLI** berbasis Python dengan enkripsi **Signal-style Double Ratchet E2EE**, **Zero-Knowledge TLS 1.3 Relay**, **Argon2id Encrypted Local Vault**, serta proteksi **1 Device = 1 Akun + Single-Use Invite Code**.
 
 ---
 
@@ -27,6 +27,66 @@ Admin mencetak kode undangan 1x pakai (`invite`) langsung dari Console server/Pt
 
 ---
 
+## Cara Install & Langsung Pakai (Zero Config!)
+
+Default client **sudah langsung terhubung ke Relay Server utama + TLS 1.3 Pinning**, dan launcher otomatis meng-install dependency pada pemakaian pertama — **tidak perlu edit file config apa pun**.
+
+> **Syarat:** Python 3.10+ & Git sudah terpasang, serta **1 Kode Invite** (`INV-XXXX-XXXX-XXXX`) dari admin untuk pendaftaran pertama kali.
+
+### 1. Windows (PowerShell)
+```powershell
+git clone https://github.com/vian0001/CLI_CHAT_ENC-MATH.git
+cd CLI_CHAT_ENC-MATH
+.\chat.ps1
+```
+
+### 2. Linux / WSL (Kali, Ubuntu, Debian) / macOS
+```bash
+git clone https://github.com/vian0001/CLI_CHAT_ENC-MATH.git
+cd CLI_CHAT_ENC-MATH
+./chat.sh
+```
+
+### 3. Android (Termux)
+```bash
+pkg update && pkg install -y git python rust clang libffi openssl
+git clone https://github.com/vian0001/CLI_CHAT_ENC-MATH.git
+cd CLI_CHAT_ENC-MATH
+./chat.sh
+```
+
+---
+
+## Alur Pemakaian
+
+1. **Register Pertama Kali (1x per Device):**
+   - Jalankan `.\chat.ps1` atau `./chat.sh` → pilih **`[2] Register`**.
+   - Masukkan **Username**, **Kode Invite** dari admin, dan buat **Passphrase Lokal** (hanya untuk mengunci file vault di perangkatmu sendiri — tidak pernah dikirim ke server).
+   - Akun & device langsung terkunci permanen, kode invite otomatis hangus.
+2. **Login Harian:**
+   - Cukup jalankan `.\chat.ps1` / `./chat.sh` → pilih **`[1] Login`** → masukkan passphrase lokal → otomatis masuk via **Ed25519 Challenge-Response**.
+3. **Mulai Chat & Verifikasi Anti-MITM:**
+   - Ketik `/users` untuk lihat akun terdaftar, lalu `/add <username>` untuk mulai chat E2EE.
+   - Ketik `/verify` untuk cocokkan **48-digit Safety Number** dengan temanmu, lalu `/verify ok`.
+
+### Daftar Command di Dalam Chat (TUI)
+
+| Command | Fungsi |
+| :--- | :--- |
+| `/users` | Melihat semua akun terdaftar & status online/offline |
+| `/add <username>` | Mengambil & memverifikasi Signed PreKey teman lalu membuka chat E2EE |
+| `/verify` | Menampilkan **48-digit Safety Number** untuk verifikasi anti-MITM |
+| `/verify ok` | Menandai kontak aktif sebagai **`✓ VERIFIED`** |
+| `/status` | Menginspeksi status **Double Ratchet** (`Ns`, `Nr`, `ratchet_pub`) & TLS pin |
+| `/ephemeral` | Toggle mode RAM-only (history tidak disimpan ke disk & history lama dibersihkan) |
+| `/wipe` | Menghapus history chat lokal dengan kontak aktif |
+| `/help` | Menampilkan daftar command |
+| `/quit` | Keluar dengan aman (`Ctrl+Q`) |
+
+*(Bisa juga jalankan dengan flag `--ephemeral`, misal `./chat.sh --ephemeral`, untuk langsung masuk mode RAM-only tanpa simpan history di disk.)*
+
+---
+
 ## Arsitektur Keamanan
 
 | Lapisan | Primitif / Mekanisme | Jaminan Keamanan |
@@ -37,129 +97,35 @@ Admin mencetak kode undangan 1x pakai (`invite`) langsung dari Console server/Pt
 | **Per-Message Ratchet** | Signal-style **Double Ratchet** (Symmetric Chain + DH Ratchet) | **Forward Secrecy** (kunci pesan dihapus segera setelah dipakai) & **Post-Compromise Security** (rotasi DH tiap balasan). |
 | **Enkripsi Pesan** | `ChaCha20-Poly1305` AEAD + **64-byte padding** + canonical AAD | Kerahasiaan, MAC integritas 128-bit, menyembunyikan panjang pesan, dan anti-tamper/redirect (`sid\|from\|to\|dh\|pn\|n\|ik_from\|ik_to`). |
 | **Anti-MITM** | **48-digit Safety Number** + TOFU identity pinning + TLS SHA-256 pinning | Otomatis memblokir sesi & memicu alert jika server menukar public key atau sertifikat TLS. |
-| **Storage Lokal** | Vault `.vault` terenkripsi `Argon2id` (64 MiB) + `ChaCha20-Poly1305` atau `--ephemeral` | Nol plaintext di disk; mode `--ephemeral` menyimpan chat hanya di RAM (hilang saat ditutup). |
+| **Storage Lokal** | Vault `.vault` terenkripsi `Argon2id` (64 MiB) + `ChaCha20-Poly1305` atau `--ephemeral` | Nol plaintext di disk; mode `--ephemeral` menyimpan chat hanya di RAM. |
 | **Relay Server** | Zero-Knowledge TLS 1.3 (`cipherchat/server.py` / `relay_node/server.mjs`) | Router ciphertext buta + antrean pesan offline terenkripsi; server tidak pernah memegang private key atau plaintext. |
 
 ---
 
-## Cara Install
+## Self-Hosting Relay Server (Opsional untuk Admin)
 
-Pastikan **Python 3.10+** dan **Git** sudah terpasang di perangkat kamu.
+Kalau ingin menjalankan server relay milik sendiri (tidak memakai server default):
 
-### 1. Windows (PowerShell)
-```powershell
-git clone https://github.com/vian0001/CLI_CHAT_ENC-MATH.git
-cd CLI_CHAT_ENC-MATH
-
-# Buat virtual environment & install dependency
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-### 2. Linux / WSL (Kali, Ubuntu, Debian) / macOS
-```bash
-git clone https://github.com/vian0001/CLI_CHAT_ENC-MATH.git
-cd CLI_CHAT_ENC-MATH
-
-# Buat virtual environment & install dependency
-python3 -m venv .venv
-./.venv/bin/pip install -r requirements.txt
-chmod +x chat.sh server.sh
-```
-
-> **Catatan WSL2:** Jika folder repo berada di drive Windows (`/mnt/d/...`), membuat venv di ext4 native (`python3 -m venv ~/.venvs/cipherchat && ~/.venvs/cipherchat/bin/pip install -r requirements.txt`) jauh lebih cepat dan otomatis terdeteksi oleh `./chat.sh`.
-
-### 3. Android (Termux)
-```bash
-pkg update && pkg install -y git python rust clang libffi openssl
-git clone https://github.com/vian0001/CLI_CHAT_ENC-MATH.git
-cd CLI_CHAT_ENC-MATH
-python -m venv .venv
-./.venv/bin/pip install -r requirements.txt
-```
-
----
-
-## Cara Pakai
-
-### Bagian A — Untuk Pengguna / Teman (Client Chat)
-
-#### Langkah 1: Pasang Konfigurasi Relay (`client_config.json`)
-Salin `client_config.example.json` menjadi `client_config.json`, lalu isi dengan alamat server & `tls_pin` dari admin (atau langsung tempel file `client_config.json` yang dikirim admin secara privat):
-```json
-{
-  "host": "relay.example.com",
-  "port": 8443,
-  "tls_pin": "SHA256_FINGERPRINT_DARI_ADMIN"
-}
-```
-*(Bisa juga override lewat argumen CLI: `python run_chat.py --host IP --port PORT --tls-pin PIN`.)*
-
-#### Langkah 2: Jalankan Aplikasi
-- **Linux / WSL / macOS / Termux:**
+- **Pterodactyl Panel (Node.js 22+ / 26 — zero `npm install`, ~35 MB RAM):**
+  Upload `relay_node/package.json` dan `relay_node/server.mjs` ke tab **Files**, jalankan `npm start`.
+- **VPS Linux / Lokal (Python Relay):**
   ```bash
-  ./chat.sh
+  ./server.sh --host 0.0.0.0 --port 8443   # Linux / WSL
+  .\server.ps1 --host 0.0.0.0 --port 8443 # Windows PowerShell
   ```
-- **Windows (PowerShell):**
-  ```powershell
-  .\chat.ps1
+- **Override tujuan server di client:**
+  ```bash
+  ./chat.sh --host IP_SERVER_LO --port 8443 --tls-pin SHA256_PIN
   ```
-*(Tambahkan `--ephemeral` jika ingin mode RAM-only tanpa menyimpan history chat ke disk.)*
+  *(Atau buat file `client_config.json` dari `client_config.example.json`.)*
 
-#### Langkah 3: Register Pertama Kali (Cukup 1x per Device!)
-1. Pilih menu **`[2] Register`**.
-2. Masukkan **Username** (3–24 karakter: huruf kecil, angka, `_`, `.`, `-`).
-3. Masukkan **Kode Invite 1x Pakai** dari admin (format `INV-XXXX-XXXX-XXXX`).
-4. Buat **Passphrase Vault Lokal** (minimal 6 karakter — hanya untuk mengunci file `vaults/<username>.vault` di perangkat kamu sendiri, **tidak pernah dikirim ke server**).
-5. Selesai! Akun & perangkat kamu kini terkunci permanen (`1 device = 1 akun`), dan kode invite langsung hangus.
-
-#### Langkah 4: Login Harian
-Setiap kali membuka terminal lagi, jalankan `./chat.sh` (atau `.\chat.ps1`) → pilih **`[1] Login`** → ketik passphrase lokal → otomatis login via **Ed25519 Challenge-Response** dan masuk ke TUI.
-
-#### Langkah 5: Perintah di Dalam Chat (TUI)
-
+### Perintah Admin Console (Ketik di Console Server / Pterodactyl)
 | Command | Fungsi |
 | :--- | :--- |
-| `/users` | Melihat semua akun terdaftar di relay & status online/offline |
-| `/add <username>` | Mengambil & memverifikasi Signed PreKey teman lalu membuka chat E2EE |
-| `/verify` | Menampilkan **48-digit Safety Number** untuk dicocokkan langsung (anti-MITM) |
-| `/verify ok` | Menandai kontak aktif sebagai **`✓ VERIFIED`** setelah Safety Number cocok |
-| `/status` | Menginspeksi status **Double Ratchet** (`Ns`, `Nr`, `ratchet_pub`) & TLS pin |
-| `/ephemeral` | Toggle mode RAM-only (history tidak disimpan ke disk & history lama dibersihkan) |
-| `/wipe` | Menghapus history chat lokal dengan kontak aktif |
-| `/help` | Menampilkan daftar semua command |
-| `/quit` | Keluar dengan aman (`Ctrl+Q`) |
-
----
-
-### Bagian B — Untuk Admin (Menjalankan Relay Server 24/7)
-
-Kamu bisa menjalankan relay di lokal/VPS (Python) atau di **Pterodactyl Panel** (Node.js 22+/26 tanpa `npm install`).
-
-#### Opsi 1: Pterodactyl Panel (Node.js 22+ / 26 — Paling Ringan, ~35 MB RAM)
-1. Upload `relay_node/package.json` dan `relay_node/server.mjs` ke root tab **Files** Pterodactyl.
-2. Pastikan startup command menjalankan `npm start` (otomatis membaca env `SERVER_PORT` & bind `0.0.0.0`).
-3. Klik **Start**. Server otomatis membuat sertifikat TLS ECDSA P-256, database `server_data/relay.db`, dan mencetak **TLS SHA-256 Pin** + **2 Starter Invite** di Console.
-
-#### Opsi 2: VPS Linux / Lokal (Python Relay)
-```bash
-# Linux / WSL
-./server.sh --host 0.0.0.0 --port 8443
-
-# Windows PowerShell
-.\server.ps1 --host 0.0.0.0 --port 8443
-```
-*(Untuk server Python khusus panel, cukup install `pip install -r requirements-server.txt` yang hanya berisi `cryptography`.)*
-
-#### Perintah Admin Console (Ketik Langsung di Console Server / Pterodactyl)
-| Command | Fungsi |
-| :--- | :--- |
-| `invite` | Cetak **1 kode invite** baru sekali pakai (`INV-XXXX-XXXX-XXXX`) |
-| `invite 5` | Cetak **5 kode invite** sekaligus (maksimal 20 per perintah) |
-| `invites` | Lihat jumlah & status kode invite (hanya prefix masked yang tersimpan di DB) |
+| `invite` / `invite 5` | Cetak 1 (atau 5) kode invite baru sekali pakai (`INV-XXXX-XXXX-XXXX`) |
+| `invites` | Lihat jumlah & status kode invite |
 | `users` | Lihat daftar akun terdaftar, status online, dan potongan `device_hash` |
 | `revoke <CODE>` | Cabut kode invite yang belum dipakai |
-| `help` | Tampilkan bantuan console |
 
 ---
 
@@ -167,41 +133,10 @@ Kamu bisa menjalankan relay di lokal/VPS (Python) atau di **Pterodactyl Panel** 
 
 ```bash
 # 11 Suite verifikasi kriptografi, Double Ratchet, 1-device lock, invite, anti-MITM & anti-replay
-./.venv/bin/python -m tests.test_e2ee_security       # Linux / WSL
-.\.venv\Scripts\python.exe -m tests.test_e2ee_security  # Windows
+./.venv/bin/python -m tests.test_e2ee_security         # Linux / WSL
+.\.venv\Scripts\python.exe -m tests.test_e2ee_security # Windows
 
 # Uji integrasi lintas runtime: Node.js Relay <-> Python E2EE Client
-./.venv/bin/python -m tests.test_node_relay          # Linux / WSL
-.\.venv\Scripts\python.exe -m tests.test_node_relay     # Windows
-```
-
----
-
-## Struktur Direktori
-
-```text
-CLI_CHAT_ENC-MATH/
-├── cipherchat/
-│   ├── protocol.py         # Framing 4B length-prefixed JSON & canonical AAD
-│   ├── crypto.py           # Ed25519, X25519 Double Ratchet, ChaCha20-Poly1305, Safety#, device_hash
-│   ├── vault.py            # Encrypted local vault (Argon2id + ChaCha20-Poly1305) & ephemeral mode
-│   ├── server.py           # Python asyncio Zero-Knowledge TLS 1.3 Relay + Admin Console
-│   ├── client_core.py      # Async TLS pinning, Ed25519 auth, TOFU pin, Double Ratchet client
-│   └── tui.py              # WhatsApp-style Split-Pane TUI (Textual)
-├── relay_node/
-│   ├── package.json        # Zero-dependency Node.js 22+/26 relay config
-│   └── server.mjs          # Wire-compatible TLS 1.3 Relay (`node:tls`, `node:crypto`, `node:sqlite`)
-├── docs/
-│   ├── tui-chat.png
-│   ├── tui-verify-status.png
-│   ├── cli-server-wizard.png
-│   └── architecture.png
-├── tests/
-│   ├── test_e2ee_security.py
-│   └── test_node_relay.py
-├── run_server.py
-├── run_chat.py
-├── client_config.example.json
-├── requirements.txt
-└── requirements-server.txt
+./.venv/bin/python -m tests.test_node_relay           # Linux / WSL
+.\.venv\Scripts\python.exe -m tests.test_node_relay    # Windows
 ```
