@@ -211,6 +211,16 @@ class RelayStorage:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def delete_user(self, username: str) -> bool:
+        with self.conn:
+            self.conn.execute("DELETE FROM group_members WHERE username = ?", (username,))
+            self.conn.execute(
+                "DELETE FROM offline_queue WHERE recipient = ? OR sender = ?",
+                (username, username),
+            )
+            cur = self.conn.execute("DELETE FROM users WHERE username = ?", (username,))
+            return cur.rowcount > 0
+
     def register_user_once(
         self,
         *,
@@ -568,9 +578,19 @@ class RelayServer:
                     self._log(f"Revoke {code}: {'OK' if ok else 'NOT FOUND / ALREADY USED'}")
                 except ProtocolError as exc:
                     self._log(str(exc))
+            elif cmd == "deluser" and len(parts) > 1:
+                try:
+                    u = normalize_username(parts[1])
+                    w = self.online.pop(u, None)
+                    if w is not None:
+                        w.close()
+                    ok = self.storage.delete_user(u)
+                    self._log(f"Delete user @{u}: {'OK (device lock unlocked)' if ok else 'NOT FOUND'}")
+                except ProtocolError as exc:
+                    self._log(str(exc))
             elif cmd == "help":
                 self._log(
-                    "Commands: invite_mode on/off | invite [n] | invites | users | groups | revoke <CODE> | help"
+                    "Commands: invite_mode on/off | invite [n] | invites | users | deluser <user> | groups | revoke <CODE> | help"
                 )
             else:
                 self._log(f"Unknown command: {cmd}. Ketik 'help'.")

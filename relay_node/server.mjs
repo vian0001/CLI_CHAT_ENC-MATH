@@ -242,6 +242,11 @@ async function createStorage(dataDir) {
     const stmtDelMember = db.prepare(
       "DELETE FROM group_members WHERE group_id = ? AND username = ?"
     );
+    const stmtDelUserGroups = db.prepare("DELETE FROM group_members WHERE username = ?");
+    const stmtDelUserOffline = db.prepare(
+      "DELETE FROM offline_queue WHERE recipient = ? OR sender = ?"
+    );
+    const stmtDelUser = db.prepare("DELETE FROM users WHERE username = ?");
     const stmtDelGroup = db.prepare("DELETE FROM groups WHERE group_id = ?");
     const stmtUpdateOwner = db.prepare("UPDATE groups SET owner = ? WHERE group_id = ?");
     const stmtEnqueue = db.prepare(
@@ -289,6 +294,21 @@ async function createStorage(dataDir) {
       },
       listUsersAdmin() {
         return stmtListUsersAdmin.all();
+      },
+      deleteUser(username) {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          stmtDelUserGroups.run(username);
+          stmtDelUserOffline.run(username, username);
+          const res = stmtDelUser.run(username);
+          db.exec("COMMIT");
+          return Number(res.changes || 0) > 0;
+        } catch {
+          try {
+            db.exec("ROLLBACK");
+          } catch {}
+          return false;
+        }
       },
       registerUserOnce({
         username,
@@ -456,6 +476,16 @@ async function createStorage(dataDir) {
       },
       listUsersAdmin() {
         return Object.values(state.users);
+      },
+      deleteUser(username) {
+        if (!state.users[username]) return false;
+        delete state.users[username];
+        for (const g of Object.values(state.groups)) {
+          g.members = g.members.filter((m) => m !== username);
+        }
+        state.offline = state.offline.filter((o) => o.recipient !== username && o.sender !== username);
+        flush();
+        return true;
       },
       registerUserOnce({
         username,
@@ -1263,8 +1293,24 @@ function startAdminConsole() {
       }
       return;
     }
+    if (cmd === "deluser" && parts[1]) {
+      try {
+        const u = normalizeUsername(parts[1]);
+        const sock = online.get(u);
+        if (sock) {
+          sendFrame(sock, { type: "error", code: "ACCOUNT_REMOVED", message: "Akun dihapus oleh admin." });
+          sock.end();
+          online.delete(u);
+        }
+        const ok = storage.deleteUser(u);
+        log(`Delete user @${u}: ${ok ? "OK (device lock unlocked)" : "NOT FOUND"}`);
+      } catch (err) {
+        log(err.message);
+      }
+      return;
+    }
     if (cmd === "help") {
-      log("Commands: invite_mode on/off | invite [n] | invites | users | groups | revoke <CODE> | help");
+      log("Commands: invite_mode on/off | invite [n] | invites | users | deluser <user> | groups | revoke <CODE> | help");
       return;
     }
     log(`Unknown command '${cmd}'. Ketik 'help'.`);
