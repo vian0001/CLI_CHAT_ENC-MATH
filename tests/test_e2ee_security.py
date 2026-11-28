@@ -516,14 +516,264 @@ async def run_all_tests() -> None:
             await c_bob.remove_group_member("lab_tkj", "bob")
             assert v_bob.get_group("lab_tkj") is None
 
-            await c_mal.close()
+            # ===============================================================
+            # ROUND-2 SECURITY AUDIT REGRESSION PoC SUITES (v1.4.0 — #1 to #8)
+            # ===============================================================
+
+            # PoC R2-#2: Kicked Ex-Member Group Message Injection Blocked + Key Purge
+            await c_alice.create_group("kick_inject")
+            await c_alice.add_group_member("kick_inject", "bob")
+            await c_alice.add_group_member("kick_inject", "charlie")
+            a_grp_msgs: list[tuple[str, str]] = []
+            a_grp_ev = asyncio.Event()
+            c_alice.on_group_message = lambda g, m: (a_grp_msgs.append((g, m["text"])), a_grp_ev.set())
+            await c_charlie.send_group_message("kick_inject", "CHARLIE_BEFORE_KICK")
+            await asyncio.wait_for(a_grp_ev.wait(), timeout=5.0)
+            assert a_grp_msgs[-1] == ("kick_inject", "CHARLIE_BEFORE_KICK")
+            ch_sk_before = v_charlie.get_own_group_key("kick_inject")
+            assert ch_sk_before is not None
+            saved_ch_sk_dict = v_alice.get_group("kick_inject")["peer_keys"]["charlie"][ch_sk_before.key_id]
+
+            # Kick Charlie -> verify Charlie's cached peer_keys are immediately purged!
+            await c_alice.remove_group_member("kick_inject", "charlie")
+            assert v_alice.get_peer_group_key("kick_inject", "charlie", ch_sk_before.key_id) is None
+
+            # Even if a colluding relay delivers a forged/stale frame from kicked Charlie while stale key exists:
+            v_alice.data["groups"]["kick_inject"]["peer_keys"]["charlie"] = {ch_sk_before.key_id: saved_ch_sk_dict}
+            forged_from_kicked = ch_sk_before.encrypt(b"INJECTED_AFTER_KICK", signing_ik_priv=v_charlie.ik_priv)
+            r2_alerts: list[str] = []
+            prev_alert_cb = c_alice.on_security_alert
+            c_alice.on_security_alert = lambda msg: r2_alerts.append(msg)
+            await c_alice._handle_incoming_group_message(
+                {
+                    "type": "deliver_group_msg",
+                    "group_id": "kick_inject",
+                    "from": "charlie",
+                    "envelope": forged_from_kicked,
+                    "ts": _time.time(),
+                    "offline": False,
+                }
+            )
+            c_alice.on_security_alert = prev_alert_cb
+            assert not any("INJECTED_AFTER_KICK" in t for _, t in a_grp_msgs), "Kicked ex-member message MUST be dropped!"
+            assert any("bukan anggota aktif" in a for a in r2_alerts), f"Expected membership rejection alert, got {r2_alerts}"
+            print("[PASS] 19. PoC R2-#2: Kicked ex-member Sender Key purged & stale/relay-injected frame BLOCKED!")
+
+            # PoC R2-#3: SKD key_id Overwrite (Replay Reset) & Distribution Validation
+            from cipherchat.crypto import SenderKeyState as _SKS
+            for bad_payload in (
+                {"group_id": "kick_inject", "key_id": "short", "chain_key": b64e(b"\x01" * 32), "iteration": 0},
+                {"group_id": "kick_inject", "key_id": "abcdef1234567890", "chain_key": b64e(b"\x01" * 16), "iteration": 0},
+                {"group_id": "kick_inject", "key_id": "abcdef1234567890", "chain_key": b64e(b"\x01" * 32), "iteration": -1},
+                {"group_id": "kick_inject", "key_id": "abcdef1234567890", "chain_key": b64e(b"\x01" * 32), "iteration": True},
+            ):
+                try:
+                    _SKS.from_distribution(sender="alice", sender_ik_pub=v_alice.ik_pub, payload=bad_payload)
+                    raise AssertionError(f"Invalid SKD payload must fail: {bad_payload}")
+                except CryptoError:
+                    pass
+
+            # Re-sending an existing key_id MUST NOT reset seen_iters / iteration!
+            bob_skd_alerts: list[str] = []
+            c_bob.on_security_alert = lambda msg: bob_skd_alerts.append(msg)
+            alice_own_sk = v_alice.get_own_group_key("kick_inject")
+            assert alice_own_sk is not None
+            b_peer_alice = v_bob.get_peer("alice")
+            assert b_peer_alice is not None
+            await c_bob._handle_skd_payload(
+                "alice",
+                b_peer_alice,
+                json.dumps(alice_own_sk.export_distribution()),
+            )
+            assert any("BLOCKED SKD REPLAY" in a for a in bob_skd_alerts), f"Expected SKD replay block, got {bob_skd_alerts}"
+            print("[PASS] 20. PoC R2-#3: Invalid SKD payloads & duplicate key_id overwrite BLOCKED!")
+
+            # PoC R2-#5: Strict req_id RPC Correlation (concurrent error MUST NOT hijack healthy RPC!)
+            assert c_alice._server_supports_req_id is True
+            for _ in range(5):
+                err_res, ok_res = await asyncio.gather(
+                    c_alice.fetch_group_info("nonexistent_grp_xyz"),
+                    c_alice.list_users(),
+                    return_exceptions=True,
+                )
+                assert isinstance(err_res, ClientError) and "GROUP_NOT_FOUND" in str(err_res), str(err_res)
+                assert isinstance(ok_res, list), f"Healthy RPC was hijacked by concurrent error: {ok_res}"
+            print("[PASS] 21. PoC R2-#5: Strict req_id correlation prevents cross-RPC error hijacking!")
+
+            # PoC R2-#1: Ghost Owner Group Takeover pasca `deluser`
+            await c_alice.create_group("ghost_takeover")
+            await c_alice.add_group_member("ghost_takeover", "bob")
             await c_alice.close()
+            deleted, affected = server.storage.delete_user("alice")
+            assert deleted is True
+            g_after = server.storage.get_group("ghost_takeover")
+            assert g_after is not None and g_after["owner"] == "bob", f"Owner must transfer to bob, got {g_after}"
+            assert "alice" not in g_after["members"]
+
+            # Attacker re-registers deleted username 'alice' and tries to hijack #ghost_takeover
+            v_hijack = LocalVault.create_new(path=vault_dir / "alice_hijack.vault", username="alice", passphrase="hijack-password")
+            c_hijack = CipherChatClient(vault=v_hijack, host="127.0.0.1", port=port, tls_pin=tls_pin)
+            await c_hijack.register(device_hash=fake_dev("alice-hijacker-new-dev"))
+            try:
+                await c_hijack.add_group_member("ghost_takeover", "alice")
+                raise AssertionError("Re-registered alice MUST NOT hijack #ghost_takeover!")
+            except ClientError as exc:
+                assert "FORBIDDEN" in str(exc), str(exc)
+            finally:
+                await c_hijack.close()
+            # Deleting the last remaining member ('bob') deletes the empty group cleanly
             await c_bob.close()
+            deleted_bob, _ = server.storage.delete_user("bob")
+            assert deleted_bob is True
+            assert server.storage.get_group("ghost_takeover") is None
+            print("[PASS] 22. PoC R2-#1: Ghost Owner takeover after `deluser` eliminated (ownership transferred / empty group deleted)!")
+
+            await c_mal.close()
             await c_charlie.close()
         finally:
             await server.stop()
 
-    print("\nALL 18 SECURITY, AUDIT-PoC, E2EE GROUP & PERFORMANCE SUITES PASSED!")
+        # PoC R2-#4: Server DoS Hardening (128 KiB frame cap, offline queue quota, group cap, pre-auth timeout)
+        from cipherchat.protocol import MAX_FRAME_BYTES, ProtocolError, send_frame
+        assert MAX_FRAME_BYTES == 128 * 1024
+        dos_dir = root / "dos_server"
+        dos_vaults = root / "dos_vaults"
+        dos_srv = RelayServer(
+            host="127.0.0.1",
+            port=0,
+            data_dir=dos_dir,
+            quiet=True,
+            max_offline_per_user=3,
+            max_groups_per_user=2,
+            pre_auth_timeout_sec=0.5,
+        )
+        await dos_srv.start()
+        try:
+            va = LocalVault.create_new(path=dos_vaults / "a.vault", username="alice", passphrase="password123")
+            vb = LocalVault.create_new(path=dos_vaults / "b.vault", username="bob", passphrase="password123")
+            ca = CipherChatClient(vault=va, host="127.0.0.1", port=dos_srv.port, tls_pin=dos_srv.tls_fingerprint)
+            cb = CipherChatClient(vault=vb, host="127.0.0.1", port=dos_srv.port, tls_pin=dos_srv.tls_fingerprint)
+            await ca.register(device_hash=fake_dev("dos-a"))
+            await cb.register(device_hash=fake_dev("dos-b"))
+            await cb.close()  # Bob goes offline
+
+            for i in range(3):
+                ack = await ca.send_message("bob", f"offline-{i}")
+                assert ack["status"] == "queued_offline"
+            try:
+                await ca.send_message("bob", "offline-overflow-4")
+                raise AssertionError("4th offline message must be rejected by OFFLINE_QUEUE_FULL!")
+            except ClientError as exc:
+                assert "OFFLINE_QUEUE_FULL" in str(exc), str(exc)
+
+            await ca.create_group("grp_one")
+            await ca.create_group("grp_two")
+            try:
+                await ca.create_group("grp_three")
+                raise AssertionError("3rd group must be rejected by GROUP_LIMIT_REACHED!")
+            except ClientError as exc:
+                assert "GROUP_LIMIT_REACHED" in str(exc), str(exc)
+
+            # Slowloris / stalled pre-auth socket MUST be closed automatically
+            import ssl as _ssl
+            raw_ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+            raw_ctx.check_hostname = False
+            raw_ctx.verify_mode = _ssl.CERT_NONE
+            r_stall, w_stall = await asyncio.open_connection("127.0.0.1", dos_srv.port, ssl=raw_ctx)
+            eof_bytes = await asyncio.wait_for(r_stall.read(16), timeout=2.0)
+            assert eof_bytes == b"", "Stalled unauthenticated socket should be closed by pre-auth timeout!"
+            w_stall.close()
+            await ca.close()
+            print("[PASS] 23. PoC R2-#4: Server DoS limits enforced (128 KiB frame, offline queue cap, group cap, pre-auth timeout)!")
+        finally:
+            await dos_srv.stop()
+
+        # PoC R2-#6: POSIX 0o600 Private Key & Vault Permissions (and intact atomic writes)
+        import os as _os
+        if _os.name != "nt":
+            assert ((dos_vaults / "a.vault").stat().st_mode & 0o777) == 0o600
+            assert ((dos_dir / "tls_key.pem").stat().st_mode & 0o777) == 0o600
+        print(f"[PASS] 24. PoC R2-#6: Private key & vault file permission hardening verified ({_os.name})!")
+
+        # PoC R2-#7: Auto-Updater Supply-Chain Hardening
+        from cipherchat.updater import (
+            check_for_updates_sync,
+            is_trusted_origin_url,
+            validate_requirements_text,
+        )
+        assert is_trusted_origin_url("https://github.com/vian0001/CLI_CHAT_ENC-MATH.git") is True
+        assert is_trusted_origin_url("git@github.com:vian0001/CLI_CHAT_ENC-MATH.git") is True
+        assert is_trusted_origin_url("https://github.com/attacker/CLI_CHAT_ENC-MATH.git") is False
+        assert is_trusted_origin_url("https://evil.example/vian0001/CLI_CHAT_ENC-MATH.git") is False
+        assert validate_requirements_text("cryptography>=44.0.0\nargon2-cffi>=23.1.0\ntextual>=1.0.0\n")[0] is True
+        for bad_req in (
+            "--extra-index-url https://evil.example/simple\n",
+            "-e git+https://evil.example/pkg.git#egg=evil\n",
+            "cryptography @ https://evil.example/backdoor.whl\n",
+            "../local_evil_pkg\n",
+        ):
+            assert validate_requirements_text(bad_req)[0] is False, f"Unsafe req line must fail: {bad_req}"
+        http_res = check_for_updates_sync(url="http://evil.example/init.py")
+        assert http_res.error and "HTTPS" in http_res.error
+        print("[PASS] 25. PoC R2-#7: Auto-updater origin validation, requirements.txt guard & HTTPS check PASSED!")
+
+        # PoC R2-#8: Per-IP Auth Failure Rate Limit (across reconnects) + Private Directory/Presence Mode
+        priv_dir = root / "priv_server"
+        priv_vaults = root / "priv_vaults"
+        priv_srv = RelayServer(
+            host="127.0.0.1",
+            port=0,
+            data_dir=priv_dir,
+            quiet=True,
+            private_directory=True,
+            enforce_loopback_limits=True,
+            ip_auth_fail_max=3,
+        )
+        await priv_srv.start()
+        try:
+            vp1 = LocalVault.create_new(path=priv_vaults / "p1.vault", username="alice", passphrase="password123")
+            vp2 = LocalVault.create_new(path=priv_vaults / "p2.vault", username="bob", passphrase="password123")
+            vp3 = LocalVault.create_new(path=priv_vaults / "p3.vault", username="stranger", passphrase="password123")
+            cp1 = CipherChatClient(vault=vp1, host="127.0.0.1", port=priv_srv.port, tls_pin=priv_srv.tls_fingerprint)
+            cp2 = CipherChatClient(vault=vp2, host="127.0.0.1", port=priv_srv.port, tls_pin=priv_srv.tls_fingerprint)
+            cp3 = CipherChatClient(vault=vp3, host="127.0.0.1", port=priv_srv.port, tls_pin=priv_srv.tls_fingerprint)
+            await cp1.register(device_hash=fake_dev("priv-a"))
+            await cp2.register(device_hash=fake_dev("priv-b"))
+            await cp3.register(device_hash=fake_dev("priv-s"))
+            await cp1.create_group("team_priv")
+            await cp1.add_group_member("team_priv", "bob")
+            visible_to_alice = [u["username"] for u in await cp1.list_users()]
+            assert visible_to_alice == ["bob"], f"Private directory leaked stranger: {visible_to_alice}"
+
+            # Per-IP auth failure lockout across SEPARATE reconnects
+            v_fake = LocalVault.create_new(path=priv_vaults / "fake_alice.vault", username="alice", passphrase="password123")
+            for _ in range(3):
+                cf = CipherChatClient(vault=v_fake, host="127.0.0.1", port=priv_srv.port, tls_pin=priv_srv.tls_fingerprint)
+                try:
+                    await cf.login()
+                    raise AssertionError("Forged key login must fail!")
+                except ClientError as exc:
+                    assert "AUTH_FAILED" in str(exc), str(exc)
+                finally:
+                    await cf.close()
+            # 4th reconnect MUST be blocked immediately at auth_begin by per-IP RATE_LIMITED!
+            cf4 = CipherChatClient(vault=v_fake, host="127.0.0.1", port=priv_srv.port, tls_pin=priv_srv.tls_fingerprint)
+            try:
+                await cf4.login()
+                raise AssertionError("4th reconnect must be IP rate-limited!")
+            except ClientError as exc:
+                assert "RATE_LIMITED" in str(exc), str(exc)
+            finally:
+                await cf4.close()
+
+            await cp1.close()
+            await cp2.close()
+            await cp3.close()
+            print("[PASS] 26. PoC R2-#8: Per-IP auth failure lockout (across reconnects) & private_directory mode PASSED!")
+        finally:
+            await priv_srv.stop()
+
+    print("\nALL 26 SECURITY, ROUND-1 & ROUND-2 AUDIT-PoC, E2EE GROUP & PERFORMANCE SUITES PASSED!")
 
 
 if __name__ == "__main__":

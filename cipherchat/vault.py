@@ -213,7 +213,13 @@ class LocalVault:
 
     def save(self) -> None:
         """Persist encrypted vault atomically using cached Argon2id key + fresh 96-bit nonce."""
+        parent_existed = self.path.parent.exists()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt" and not parent_existed:
+            try:
+                os.chmod(self.path.parent, 0o700)
+            except OSError:
+                pass
         to_persist = self.data
         if self.ephemeral:
             to_persist = dict(self.data)
@@ -232,9 +238,27 @@ class LocalVault:
         ct = ChaCha20Poly1305(self._vault_key).encrypt(nonce, plaintext, aad)
 
         wrapper = {"header": header, "ciphertext": b64e(ct)}
+        payload_bytes = json.dumps(wrapper, indent=2).encode("utf-8")
         tmp_path = self.path.with_suffix(".vault.tmp")
-        tmp_path.write_text(json.dumps(wrapper, indent=2), encoding="utf-8")
-        os.replace(tmp_path, self.path)
+        if os.name != "nt":
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload_bytes)
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp_path, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+        else:
+            tmp_path.write_bytes(payload_bytes)
+            os.replace(tmp_path, self.path)
 
     # ---- Peer TOFU Pins & Verification ----
 
@@ -344,20 +368,39 @@ class LocalVault:
 
     def upsert_group_meta(self, group_id: str, *, owner: str, members: list[str]) -> dict[str, Any]:
         groups = self.data.setdefault("groups", {})
+        member_list = sorted(set(members))
+        member_set = set(member_list)
         g = groups.setdefault(
             group_id,
             {
                 "owner": owner,
-                "members": sorted(set(members)),
+                "members": member_list,
                 "own_key": None,
                 "peer_keys": {},
+                "seen_peer_key_ids": {},
                 "distributed_to": [],
             },
         )
         g["owner"] = owner
-        g["members"] = sorted(set(members))
+        g["members"] = member_list
+        g.setdefault("seen_peer_key_ids", {})
+        # Security Fix #2: Immediately purge Sender Keys belonging to removed/kicked members!
+        peer_keys = g.setdefault("peer_keys", {})
+        for old_member in list(peer_keys.keys()):
+            if old_member not in member_set:
+                del peer_keys[old_member]
         self.save()
         return g
+
+    def purge_peer_group_keys(self, group_id: str, username: str) -> bool:
+        """Explicitly purge cached Sender Keys for a kicked/removed group member."""
+        g = self.get_group(group_id)
+        if not g:
+            return False
+        removed = g.setdefault("peer_keys", {}).pop(username, None) is not None
+        if removed:
+            self.save()
+        return removed
 
     def delete_group(self, group_id: str) -> None:
         self.data.setdefault("groups", {}).pop(group_id, None)
@@ -401,7 +444,38 @@ class LocalVault:
             return None
         return SenderKeyState.from_dict(kdict)
 
+    def has_seen_peer_group_key_id(self, group_id: str, sender: str, key_id: str) -> bool:
+        g = self.get_group(group_id)
+        if not g:
+            return False
+        seen = g.get("seen_peer_key_ids", {}).get(sender, [])
+        if key_id in seen:
+            return True
+        return key_id in g.get("peer_keys", {}).get(sender, {})
+
+    def register_peer_group_key(self, group_id: str, sender: str, state: SenderKeyState) -> bool:
+        """Install a NEW peer Sender Key from SKD. Rejects overwriting any previously seen key_id."""
+        g = self.get_group(group_id)
+        if not g:
+            return False
+        seen_map = g.setdefault("seen_peer_key_ids", {})
+        seen_list = seen_map.setdefault(sender, [])
+        smap = g.setdefault("peer_keys", {}).setdefault(sender, {})
+        if state.key_id in seen_list or state.key_id in smap:
+            return False
+        seen_list.append(state.key_id)
+        if len(seen_list) > 200:
+            del seen_list[: len(seen_list) - 200]
+        smap[state.key_id] = state.to_dict()
+        # Keep at most 4 recent rotated keys per sender in group
+        if len(smap) > 4:
+            oldest = next(iter(smap))
+            del smap[oldest]
+        self.save()
+        return True
+
     def save_peer_group_key(self, group_id: str, sender: str, state: SenderKeyState) -> None:
+        """Persist ratcheted state of an active peer Sender Key (post-decryption)."""
         g = self.data.setdefault("groups", {}).setdefault(
             group_id,
             {
@@ -409,9 +483,15 @@ class LocalVault:
                 "members": sorted({self.username, sender}),
                 "own_key": None,
                 "peer_keys": {},
+                "seen_peer_key_ids": {},
                 "distributed_to": [],
             },
         )
+        seen_list = g.setdefault("seen_peer_key_ids", {}).setdefault(sender, [])
+        if state.key_id not in seen_list:
+            seen_list.append(state.key_id)
+            if len(seen_list) > 200:
+                del seen_list[: len(seen_list) - 200]
         smap = g.setdefault("peer_keys", {}).setdefault(sender, {})
         smap[state.key_id] = state.to_dict()
         # Keep at most 4 recent rotated keys per sender in group

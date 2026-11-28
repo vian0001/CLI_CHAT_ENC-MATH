@@ -35,11 +35,12 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.x509.oid import NameOID
 
-from .protocol import build_group_aad, build_message_aad
+from .protocol import ProtocolError, build_group_aad, build_message_aad, normalize_group_id
 
 MAX_SKIP = 100
 MAX_SKIPPED_TOTAL = 500
 PAD_BLOCK_SIZE = 64
+KEY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 def _prune_skipped(mk_skipped: dict[str, bytes]) -> None:
@@ -723,13 +724,42 @@ class SenderKeyState:
         sender_ik_pub: bytes,
         payload: dict[str, Any],
     ) -> "SenderKeyState":
+        if not isinstance(payload, dict):
+            raise CryptoError("SKD payload harus berupa JSON object.")
+        if len(sender_ik_pub) != 32:
+            raise CryptoError("sender_ik_pub wajib 32 byte.")
+        try:
+            gid = normalize_group_id(str(payload["group_id"]))
+        except (KeyError, ProtocolError) as exc:
+            raise CryptoError(f"SKD group_id tidak valid: {exc}") from exc
+
+        key_id = str(payload.get("key_id", ""))
+        if not KEY_ID_RE.match(key_id):
+            raise CryptoError("SKD key_id tidak valid (wajib 8-64 karakter alfanumerik).")
+
+        raw_ck = payload.get("chain_key")
+        if not isinstance(raw_ck, str) or not raw_ck:
+            raise CryptoError("SKD chain_key hilang atau bukan string base64.")
+        try:
+            chain_key = b64d(raw_ck)
+        except Exception as exc:
+            raise CryptoError("SKD chain_key base64 rusak.") from exc
+        if len(chain_key) != 32:
+            raise CryptoError(f"SKD chain_key wajib 32 byte (diterima {len(chain_key)} byte).")
+
+        raw_iter = payload.get("iteration")
+        if isinstance(raw_iter, bool) or not isinstance(raw_iter, int):
+            raise CryptoError("SKD iteration wajib integer non-negatif.")
+        if raw_iter < 0 or raw_iter > 1_000_000_000:
+            raise CryptoError(f"SKD iteration di luar batas aman: {raw_iter}")
+
         return cls(
-            group_id=str(payload["group_id"]),
+            group_id=gid,
             sender=sender,
             sender_ik_pub=sender_ik_pub,
-            key_id=str(payload["key_id"]),
-            chain_key=b64d(str(payload["chain_key"])),
-            iteration=int(payload["iteration"]),
+            key_id=key_id,
+            chain_key=chain_key,
+            iteration=raw_iter,
         )
 
     def encrypt(self, plaintext: bytes, *, signing_ik_priv: bytes) -> dict[str, Any]:
@@ -859,6 +889,11 @@ def ensure_tls_certificate(cert_path: Path, key_path: Path, extra_hosts: list[st
     """Create a self-signed ECDSA P-256 TLS certificate if missing. Returns SHA-256 fingerprint."""
     cert_path.parent.mkdir(parents=True, exist_ok=True)
     if cert_path.exists() and key_path.exists():
+        if os.name != "nt":
+            try:
+                os.chmod(key_path, 0o600)
+            except OSError:
+                pass
         cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
         return cert.fingerprint(hashes.SHA256()).hex()
 
@@ -895,13 +930,28 @@ def ensure_tls_certificate(cert_path: Path, key_path: Path, extra_hosts: list[st
     )
 
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    key_path.write_bytes(
-        key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
+    key_bytes = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
     )
+    if os.name != "nt":
+        fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(key_bytes)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+    else:
+        key_path.write_bytes(key_bytes)
     return cert.fingerprint(hashes.SHA256()).hex()
 
 

@@ -39,7 +39,14 @@ async def run_node_test() -> None:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
 
-        env = dict(os.environ, DATA_DIR=str(data_dir), HOST="127.0.0.1", SERVER_PORT=str(port))
+        env = dict(
+            os.environ,
+            DATA_DIR=str(data_dir),
+            HOST="127.0.0.1",
+            SERVER_PORT=str(port),
+            MAX_OFFLINE_PER_USER="3",
+            MAX_GROUPS_PER_USER="2",
+        )
         proc = subprocess.Popen(
             [node_bin, str(server_mjs)],
             env=env,
@@ -135,9 +142,59 @@ async def run_node_test() -> None:
             assert bob_g[-1] == ("squad_tkj", "alice", "POST_KICK_OK")
             print("[NODE PASS] 4. E2EE Group Chat + Sender-Keys kick auto-rotation PASSED on Node relay!")
 
+            # 4. Strict req_id correlation on Node.js relay (concurrent error MUST NOT hijack healthy RPC)
+            assert ca._server_supports_req_id is True
+            err_r, ok_r = await asyncio.gather(
+                ca.fetch_group_info("no_such_node_grp"),
+                ca.list_users(),
+                return_exceptions=True,
+            )
+            assert isinstance(err_r, ClientError) and "GROUP_NOT_FOUND" in str(err_r), str(err_r)
+            assert isinstance(ok_r, list), f"Node req_id correlation failed: {ok_r}"
+
+            # 5. Ghost Owner Takeover blocked after console `deluser alice` (ownership transfers to Bob!)
+            bob_ev_removed = asyncio.Event()
+            removed_events: list[dict] = []
+            cb.on_group_event = lambda ev: (removed_events.append(ev), bob_ev_removed.set())
+            proc.stdin.write("invite_mode off\ndeluser alice\n")
+            proc.stdin.flush()
+            await asyncio.wait_for(bob_ev_removed.wait(), timeout=5.0)
+            assert removed_events[-1]["event"] == "member_removed"
+            assert removed_events[-1]["owner"] == "bob"
+
+            va_hijack = LocalVault.create_new(path=vault_dir / "a_hijack.vault", username="alice", passphrase="password123")
+            ca_hijack = CipherChatClient(vault=va_hijack, host="127.0.0.1", port=port, tls_pin=fp)
+            await ca_hijack.register(device_hash=fdev("alice-hijacker"))
+            try:
+                await ca_hijack.add_group_member("squad_tkj", "alice")
+                raise AssertionError("Re-registered alice MUST NOT hijack #squad_tkj on Node relay!")
+            except ClientError as exc:
+                assert "FORBIDDEN" in str(exc), str(exc)
+            print("[NODE PASS] 5. req_id correlation + Ghost Owner takeover defense PASSED on Node relay!")
+
+            # 6. Offline Queue Quota (MAX_OFFLINE_PER_USER=3) & Group Limit (MAX_GROUPS_PER_USER=2) on Node relay
+            await cc.close()  # Charlie goes offline
+            for i in range(3):
+                ack = await cb.send_message("charlie", f"node-offline-{i}")
+                assert ack["status"] == "queued_offline"
+            try:
+                await cb.send_message("charlie", "node-offline-overflow-4")
+                raise AssertionError("4th offline DM must fail with OFFLINE_QUEUE_FULL on Node relay!")
+            except ClientError as exc:
+                assert "OFFLINE_QUEUE_FULL" in str(exc), str(exc)
+
+            # Bob already owns #squad_tkj (transferred from alice!), so creating 1 more hits limit=2, next fails!
+            await cb.create_group("bob_grp_2")
+            try:
+                await cb.create_group("bob_grp_3")
+                raise AssertionError("Exceeding MAX_GROUPS_PER_USER=2 must fail with GROUP_LIMIT_REACHED!")
+            except ClientError as exc:
+                assert "GROUP_LIMIT_REACHED" in str(exc), str(exc)
+            print("[NODE PASS] 6. Node relay DoS quotas (offline_queue cap & group limit) PASSED!")
+
             await ca.close()
+            await ca_hijack.close()
             await cb.close()
-            await cc.close()
         finally:
             proc.terminate()
             try:
@@ -145,7 +202,7 @@ async def run_node_test() -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-    print("\nALL NODE.JS 26 RELAY (OPEN 1-DEVICE + INVITE TOGGLE + E2EE GROUPS) TESTS PASSED!")
+    print("\nALL 6 NODE.JS 26 RELAY (OPEN 1-DEVICE + INVITE TOGGLE + E2EE GROUPS + v1.4.0 HARDENING) TESTS PASSED!")
 
 
 if __name__ == "__main__":

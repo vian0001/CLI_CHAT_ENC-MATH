@@ -17,11 +17,21 @@ import readline from "node:readline";
 import tls from "node:tls";
 import { execFileSync } from "node:child_process";
 
-const MAX_FRAME_BYTES = 1024 * 1024;
+const MAX_FRAME_BYTES = 128 * 1024; // 128 KiB safety cap against DoS OOM / disk exhaustion
 const CHALLENGE_TTL_MS = 30_000;
 const MAX_AUTH_FAILURES = 5;
 const IP_REG_WINDOW_MS = 3600_000;
 const IP_REG_MAX_PER_WINDOW = 6;
+const IP_AUTH_FAIL_WINDOW_MS = 300_000;
+const IP_AUTH_FAIL_MAX = Number(process.env.IP_AUTH_FAIL_MAX || "15");
+const USER_MSG_WINDOW_MS = 10_000;
+const USER_MSG_MAX_PER_WINDOW = Number(process.env.USER_MSG_MAX_PER_WINDOW || "60");
+const MAX_OFFLINE_PER_USER = Number(process.env.MAX_OFFLINE_PER_USER || "500");
+const MAX_GROUPS_PER_USER = Number(process.env.MAX_GROUPS_PER_USER || "20");
+const MAX_GROUP_MEMBERS = 100;
+const MAX_CONNS_PER_IP = Number(process.env.MAX_CONNS_PER_IP || "32");
+const PRE_AUTH_TIMEOUT_MS = Number(process.env.PRE_AUTH_TIMEOUT_SEC || "20") * 1000;
+const PARTIAL_FRAME_TIMEOUT_MS = 15_000;
 
 const USERNAME_RE = /^[a-z0-9_.-]{3,24}$/;
 const GROUP_ID_RE = /^[a-z0-9_-]{2,24}$/;
@@ -35,6 +45,12 @@ const PORT = Number(process.env.SERVER_PORT || process.env.PORT || "8443");
 
 let requireInvite = ["1", "true", "yes", "on"].includes(
   String(process.env.REQUIRE_INVITE || "0").trim().toLowerCase()
+);
+let privateDirectory = ["1", "true", "yes", "on"].includes(
+  String(process.env.PRIVATE_DIRECTORY || "0").trim().toLowerCase()
+);
+const enforceLoopbackLimits = ["1", "true", "yes", "on"].includes(
+  String(process.env.ENFORCE_LOOPBACK_LIMITS || "0").trim().toLowerCase()
 );
 
 function log(msg) {
@@ -249,6 +265,16 @@ async function createStorage(dataDir) {
     const stmtDelUser = db.prepare("DELETE FROM users WHERE username = ?");
     const stmtDelGroup = db.prepare("DELETE FROM groups WHERE group_id = ?");
     const stmtUpdateOwner = db.prepare("UPDATE groups SET owner = ? WHERE group_id = ?");
+    const stmtFindUserGroupsOrOwned = db.prepare(
+      "SELECT group_id FROM group_members WHERE username = ? UNION SELECT group_id FROM groups WHERE owner = ?"
+    );
+    const stmtCountOwnedGroups = db.prepare("SELECT COUNT(*) AS cnt FROM groups WHERE owner = ?");
+    const stmtGetSharedPeers = db.prepare(
+      "SELECT DISTINCT gm2.username FROM group_members gm1 JOIN group_members gm2 ON gm1.group_id = gm2.group_id WHERE gm1.username = ? AND gm2.username != ?"
+    );
+    const stmtCountOffline = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM offline_queue WHERE recipient = ?"
+    );
     const stmtEnqueue = db.prepare(
       "INSERT INTO offline_queue (recipient, sender, kind, group_id, envelope_json, queued_at) VALUES (?, ?, ?, ?, ?, ?)"
     );
@@ -256,6 +282,18 @@ async function createStorage(dataDir) {
       "SELECT id, sender, kind, group_id, envelope_json, queued_at FROM offline_queue WHERE recipient = ? ORDER BY id ASC"
     );
     const stmtPopDel = db.prepare("DELETE FROM offline_queue WHERE id = ?");
+
+    // Self-heal any legacy ghost owners on startup
+    for (const row of db.prepare("SELECT group_id, owner FROM groups").all()) {
+      const gid = String(row.group_id);
+      const owner = String(row.owner);
+      const rem = stmtGetMembers.all(gid).map((r) => String(r.username));
+      if (!rem.length) {
+        stmtDelGroup.run(gid);
+      } else if (!rem.includes(owner)) {
+        stmtUpdateOwner.run(rem[0], gid);
+      }
+    }
 
     const getGroup = (gid) => {
       const g = stmtGetGroup.get(gid);
@@ -296,18 +334,36 @@ async function createStorage(dataDir) {
         return stmtListUsersAdmin.all();
       },
       deleteUser(username) {
+        const affectedGroups = [];
         db.exec("BEGIN IMMEDIATE");
         try {
+          const gids = stmtFindUserGroupsOrOwned.all(username, username).map((r) => String(r.group_id));
           stmtDelUserGroups.run(username);
+          for (const gid of gids) {
+            const gRow = stmtGetGroup.get(gid);
+            if (!gRow) continue;
+            const rem = stmtGetMembers.all(gid).map((r) => String(r.username));
+            if (!rem.length) {
+              stmtDelGroup.run(gid);
+              affectedGroups.push({ group_id: gid, owner: "", members: [] });
+            } else {
+              let newOwner = String(gRow.owner);
+              if (newOwner === username || !rem.includes(newOwner)) {
+                newOwner = rem[0];
+                stmtUpdateOwner.run(newOwner, gid);
+              }
+              affectedGroups.push({ group_id: gid, owner: newOwner, members: rem });
+            }
+          }
           stmtDelUserOffline.run(username, username);
           const res = stmtDelUser.run(username);
           db.exec("COMMIT");
-          return Number(res.changes || 0) > 0;
+          return { deleted: Number(res.changes || 0) > 0, affectedGroups };
         } catch {
           try {
             db.exec("ROLLBACK");
           } catch {}
-          return false;
+          return { deleted: false, affectedGroups: [] };
         }
       },
       registerUserOnce({
@@ -361,19 +417,30 @@ async function createStorage(dataDir) {
           return [false, "ALREADY_REGISTERED", "Identity key ini sudah terikat pada akun lain (1 keypair = 1 akun)."];
         }
       },
+      getSharedPeers(username) {
+        return new Set(stmtGetSharedPeers.all(username, username).map((r) => String(r.username)));
+      },
       createGroup(groupId, owner) {
+        const ownedCnt = Number(stmtCountOwnedGroups.get(owner)?.cnt || 0);
+        if (ownedCnt >= MAX_GROUPS_PER_USER) {
+          return [
+            false,
+            "GROUP_LIMIT_REACHED",
+            `Batas maksimal ${MAX_GROUPS_PER_USER} grup per user telah tercapai.`,
+          ];
+        }
         const now = Date.now() / 1000;
         db.exec("BEGIN IMMEDIATE");
         try {
           stmtInsertGroup.run(groupId, owner, now);
           stmtInsertMember.run(groupId, owner, now);
           db.exec("COMMIT");
-          return [true, { group_id: groupId, owner, members: [owner] }];
+          return [true, "OK", { group_id: groupId, owner, members: [owner] }];
         } catch {
           try {
             db.exec("ROLLBACK");
           } catch {}
-          return [false, `Grup '#${groupId}' sudah ada. Pilih nama grup lain.`];
+          return [false, "GROUP_EXISTS", `Grup '#${groupId}' sudah ada. Pilih nama grup lain.`];
         }
       },
       getGroup,
@@ -404,7 +471,10 @@ async function createStorage(dataDir) {
         return { group_id: groupId, owner: newOwner, members: rem };
       },
       enqueueOffline({ recipient, sender, envelope, kind = "dm", groupId = null }) {
+        const cnt = Number(stmtCountOffline.get(recipient)?.cnt || 0);
+        if (cnt >= MAX_OFFLINE_PER_USER) return false;
         stmtEnqueue.run(recipient, sender, kind, groupId, JSON.stringify(envelope), Date.now() / 1000);
+        return true;
       },
       popOfflineMessages(recipient) {
         const rows = stmtPopRead.all(recipient);
@@ -430,8 +500,13 @@ async function createStorage(dataDir) {
     }
     const flush = () => {
       const tmp = `${jsonPath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(state));
+      fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
       fs.renameSync(tmp, jsonPath);
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(jsonPath, 0o600);
+        } catch {}
+      }
     };
     return {
       backend: `json-fallback (${jsonPath}) [sqlite unavailable: ${err.message}]`,
@@ -478,14 +553,26 @@ async function createStorage(dataDir) {
         return Object.values(state.users);
       },
       deleteUser(username) {
-        if (!state.users[username]) return false;
+        if (!state.users[username]) return { deleted: false, affectedGroups: [] };
         delete state.users[username];
-        for (const g of Object.values(state.groups)) {
+        const affectedGroups = [];
+        for (const [gid, g] of Object.entries(state.groups)) {
+          const had = g.members.includes(username) || g.owner === username;
+          if (!had) continue;
           g.members = g.members.filter((m) => m !== username);
+          if (!g.members.length) {
+            delete state.groups[gid];
+            affectedGroups.push({ group_id: gid, owner: "", members: [] });
+          } else {
+            if (g.owner === username || !g.members.includes(g.owner)) {
+              g.owner = g.members[0];
+            }
+            affectedGroups.push({ group_id: gid, owner: g.owner, members: [...g.members] });
+          }
         }
         state.offline = state.offline.filter((o) => o.recipient !== username && o.sender !== username);
         flush();
-        return true;
+        return { deleted: true, affectedGroups };
       },
       registerUserOnce({
         username,
@@ -527,11 +614,26 @@ async function createStorage(dataDir) {
         flush();
         return [true, "OK", "OK"];
       },
+      getSharedPeers(username) {
+        const peers = new Set();
+        for (const g of Object.values(state.groups)) {
+          if (g.members.includes(username)) {
+            for (const m of g.members) {
+              if (m !== username) peers.add(m);
+            }
+          }
+        }
+        return peers;
+      },
       createGroup(groupId, owner) {
-        if (state.groups[groupId]) return [false, `Grup '#${groupId}' sudah ada.`];
+        const ownedCnt = Object.values(state.groups).filter((g) => g.owner === owner).length;
+        if (ownedCnt >= MAX_GROUPS_PER_USER) {
+          return [false, "GROUP_LIMIT_REACHED", `Batas maksimal ${MAX_GROUPS_PER_USER} grup per user telah tercapai.`];
+        }
+        if (state.groups[groupId]) return [false, "GROUP_EXISTS", `Grup '#${groupId}' sudah ada.`];
         state.groups[groupId] = { group_id: groupId, owner, members: [owner] };
         flush();
-        return [true, state.groups[groupId]];
+        return [true, "OK", state.groups[groupId]];
       },
       getGroup(gid) {
         return state.groups[gid] || null;
@@ -563,8 +665,11 @@ async function createStorage(dataDir) {
         return g;
       },
       enqueueOffline({ recipient, sender, envelope, kind = "dm", groupId = null }) {
+        const cnt = state.offline.filter((o) => o.recipient === recipient).length;
+        if (cnt >= MAX_OFFLINE_PER_USER) return false;
         state.offline.push({ recipient, sender, kind, group_id: groupId, envelope, queued_at: Date.now() / 1000 });
         flush();
+        return true;
       },
       popOfflineMessages(recipient) {
         const matched = [];
@@ -615,6 +720,12 @@ function ensureTlsCert(dataDir) {
     );
   }
 
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(keyPath, 0o600);
+    } catch {}
+  }
+
   const certPem = fs.readFileSync(certPath);
   const keyPem = fs.readFileSync(keyPath);
   const x509 = new crypto.X509Certificate(certPem);
@@ -630,10 +741,23 @@ const storage = await createStorage(DATA_DIR);
 const { certPem, keyPem, fpHex } = ensureTlsCert(DATA_DIR);
 const online = new Map();
 const ipRegTimes = new Map();
+const ipAuthFails = new Map();
+const ipConns = new Map();
+const userMsgTimes = new Map();
+
+function cleanIp(ip) {
+  return String(ip || "").replace(/^::ffff:/, "");
+}
+
+function isIpExempt(ip) {
+  const c = cleanIp(ip);
+  if (enforceLoopbackLimits) return !c;
+  return !c || c === "127.0.0.1" || c === "::1";
+}
 
 function checkIpRateLimit(ip) {
-  const clean = String(ip || "").replace(/^::ffff:/, "");
-  if (!clean || clean === "127.0.0.1" || clean === "::1") return true;
+  if (isIpExempt(ip)) return true;
+  const clean = cleanIp(ip);
   const now = Date.now();
   const recent = (ipRegTimes.get(clean) || []).filter((t) => now - t < IP_REG_WINDOW_MS);
   ipRegTimes.set(clean, recent);
@@ -641,17 +765,56 @@ function checkIpRateLimit(ip) {
 }
 
 function recordIpReg(ip) {
-  const clean = String(ip || "").replace(/^::ffff:/, "");
-  if (!clean || clean === "127.0.0.1" || clean === "::1") return;
+  if (isIpExempt(ip)) return;
+  const clean = cleanIp(ip);
   const list = ipRegTimes.get(clean) || [];
   list.push(Date.now());
   ipRegTimes.set(clean, list);
 }
 
+function checkIpAuthLimit(ip) {
+  if (isIpExempt(ip)) return true;
+  const clean = cleanIp(ip);
+  const now = Date.now();
+  const recent = (ipAuthFails.get(clean) || []).filter((t) => now - t < IP_AUTH_FAIL_WINDOW_MS);
+  ipAuthFails.set(clean, recent);
+  return recent.length < IP_AUTH_FAIL_MAX;
+}
+
+function recordIpAuthFail(ip) {
+  if (isIpExempt(ip)) return;
+  const clean = cleanIp(ip);
+  const list = ipAuthFails.get(clean) || [];
+  list.push(Date.now());
+  ipAuthFails.set(clean, list);
+}
+
+function checkAndRecordUserMsgRate(username) {
+  const now = Date.now();
+  const recent = (userMsgTimes.get(username) || []).filter((t) => now - t < USER_MSG_WINDOW_MS);
+  if (recent.length >= USER_MSG_MAX_PER_WINDOW) {
+    userMsgTimes.set(username, recent);
+    return false;
+  }
+  recent.push(now);
+  userMsgTimes.set(username, recent);
+  return true;
+}
+
+function visibleOnlineUsers(username) {
+  if (!privateDirectory) return Array.from(online.keys()).sort();
+  const peers = storage.getSharedPeers(username);
+  return Array.from(online.keys())
+    .filter((u) => u === username || peers.has(u))
+    .sort();
+}
+
 function broadcastPresence(username, isOnline) {
   const frame = { type: "presence", username, online: isOnline };
+  const allowed = privateDirectory ? storage.getSharedPeers(username) : null;
   for (const [u, sock] of online.entries()) {
     if (u === username) continue;
+    if (allowed && !allowed.has(u)) continue;
     if (!sendFrame(sock, frame)) online.delete(u);
   }
 }
@@ -685,12 +848,45 @@ const server = tls.createServer(
   { cert: certPem, key: keyPem, minVersion: "TLSv1.2" },
   (socket) => {
     const peerIp = socket.remoteAddress || "";
+    const peerIpClean = cleanIp(peerIp);
     const peer = `${peerIp || "?"}:${socket.remotePort || "?"}`;
     const tlsVer = socket.getProtocol?.() || "TLS";
+
+    if (!isIpExempt(peerIp)) {
+      const active = ipConns.get(peerIpClean) || 0;
+      if (active >= MAX_CONNS_PER_IP) {
+        socket.destroy();
+        return;
+      }
+      ipConns.set(peerIpClean, active + 1);
+    }
+
+    socket.setKeepAlive(true, 60_000);
     let authedUser = null;
     let pending = null;
     let authFailures = 0;
     let rxBuf = Buffer.alloc(0);
+    let cleaned = false;
+    let partialFrameTimer = null;
+
+    // Security Fix #4: Close unauthenticated sockets that stall (anti-Slowloris)
+    let preAuthTimer = setTimeout(() => {
+      if (!authedUser && !socket.destroyed) socket.destroy();
+    }, PRE_AUTH_TIMEOUT_MS);
+
+    const clearPreAuthTimer = () => {
+      if (preAuthTimer) {
+        clearTimeout(preAuthTimer);
+        preAuthTimer = null;
+      }
+    };
+
+    const clearPartialTimer = () => {
+      if (partialFrameTimer) {
+        clearTimeout(partialFrameTimer);
+        partialFrameTimer = null;
+      }
+    };
 
     const handleFrame = (frame) => {
       if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
@@ -698,6 +894,11 @@ const server = tls.createServer(
         return;
       }
       const ftype = String(frame.type || "");
+      const reqId =
+        typeof frame.req_id === "string" && frame.req_id.length > 0 && frame.req_id.length <= 64
+          ? frame.req_id
+          : null;
+      const reply = (payload) => sendFrame(socket, reqId ? { ...payload, req_id: reqId } : payload);
 
       // ---- Register (Open 1-Device by default; optional Invite-Only mode) ----
       if (ftype === "register_begin") {
@@ -708,12 +909,12 @@ const server = tls.createServer(
           const rawInv = String(frame.invite_code || "").trim();
           inviteCode = rawInv ? normalizeInviteCode(rawInv) : "";
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: err.message });
           return;
         }
 
         if (!checkIpRateLimit(peerIp)) {
-          sendFrame(socket, {
+          reply({
             type: "error",
             code: "RATE_LIMITED",
             message: "Terlalu banyak percobaan daftar dari jaringan ini. Coba lagi nanti.",
@@ -722,7 +923,7 @@ const server = tls.createServer(
         }
         if (requireInvite) {
           if (!inviteCode) {
-            sendFrame(socket, {
+            reply({
               type: "error",
               code: "INVITE_REQUIRED",
               message: "Server dalam mode Invite-Only. Masukkan Kode Invite dari admin.",
@@ -730,7 +931,7 @@ const server = tls.createServer(
             return;
           }
           if (!storage.isInviteValid(inviteCode)) {
-            sendFrame(socket, {
+            reply({
               type: "error",
               code: "INVALID_INVITE",
               message: "Kode invite tidak valid atau sudah terpakai (1x pakai).",
@@ -740,7 +941,7 @@ const server = tls.createServer(
           }
         }
         if (storage.deviceExists(deviceHash)) {
-          sendFrame(socket, {
+          reply({
             type: "error",
             code: "DEVICE_ALREADY_REGISTERED",
             message: "Device ini sudah pernah mendaftar akun (limit 1 device = 1 akun). Gunakan Login.",
@@ -749,7 +950,7 @@ const server = tls.createServer(
           return;
         }
         if (storage.userExists(username)) {
-          sendFrame(socket, {
+          reply({
             type: "error",
             code: "ALREADY_REGISTERED",
             message: `Username '${username}' sudah terdaftar (limit 1x register per akun). Login dengan vault key asli.`,
@@ -767,14 +968,14 @@ const server = tls.createServer(
           nonce,
           expiresAt: Date.now() + CHALLENGE_TTL_MS,
         };
-        sendFrame(socket, { type: "register_challenge", username, challenge: b64e(nonce) });
+        reply({ type: "register_challenge", username, challenge: b64e(nonce) });
         return;
       }
 
       if (ftype === "register_complete") {
         if (!pending || pending.mode !== "register" || Date.now() > pending.expiresAt) {
           pending = null;
-          sendFrame(socket, {
+          reply({
             type: "error",
             code: "CHALLENGE_EXPIRED",
             message: "Challenge register tidak valid atau kadaluarsa.",
@@ -808,7 +1009,7 @@ const server = tls.createServer(
             throw new Error("Invalid key length (must be 32 bytes).");
           }
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: err.message });
           return;
         }
 
@@ -819,11 +1020,11 @@ const server = tls.createServer(
             registerProofPayload(username, chal.nonce, spkPub, deviceHash, inviteCode)
           )
         ) {
-          sendFrame(socket, { type: "error", code: "INVALID_PROOF", message: "Proof-of-possession signature invalid." });
+          reply({ type: "error", code: "INVALID_PROOF", message: "Proof-of-possession signature invalid." });
           return;
         }
         if (!ed25519Verify(ikPub, spkSig, spkSignPayload(username, spkPub))) {
-          sendFrame(socket, { type: "error", code: "INVALID_SPK_SIG", message: "Signed PreKey signature invalid." });
+          reply({ type: "error", code: "INVALID_SPK_SIG", message: "Signed PreKey signature invalid." });
           return;
         }
 
@@ -837,19 +1038,21 @@ const server = tls.createServer(
           need_invite: requireInvite,
         });
         if (!ok) {
-          sendFrame(socket, { type: "error", code: errCode, message: errMsg });
+          reply({ type: "error", code: errCode, message: errMsg });
           log(`Rejected register (${errCode}) for '${username}' from ${peer}`);
           return;
         }
 
         recordIpReg(peerIp);
         authedUser = username;
+        clearPreAuthTimer();
         online.set(username, socket);
         log(`Registered (1x device locked) '${username}' dev=${deviceHash.slice(0, 12)}... via ${tlsVer}`);
-        sendFrame(socket, {
+        reply({
           type: "register_ok",
           username,
-          online_users: Array.from(online.keys()).sort(),
+          online_users: visibleOnlineUsers(username),
+          req_id_supported: true,
         });
         broadcastPresence(username, true);
         return;
@@ -857,27 +1060,44 @@ const server = tls.createServer(
 
       // ---- Challenge-Response Login ----
       if (ftype === "auth_begin") {
+        if (!checkIpAuthLimit(peerIp)) {
+          reply({
+            type: "error",
+            code: "RATE_LIMITED",
+            message: "Terlalu banyak percobaan login gagal dari IP ini. Coba lagi nanti.",
+          });
+          return;
+        }
         let username;
         try {
           username = normalizeUsername(frame.username);
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_USERNAME", message: err.message });
+          reply({ type: "error", code: "BAD_USERNAME", message: err.message });
           return;
         }
         if (!storage.userExists(username)) {
-          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `Akun '${username}' belum terdaftar.` });
+          reply({ type: "error", code: "USER_NOT_FOUND", message: `Akun '${username}' belum terdaftar.` });
           return;
         }
         const nonce = crypto.randomBytes(32);
         pending = { mode: "auth", username, nonce, expiresAt: Date.now() + CHALLENGE_TTL_MS };
-        sendFrame(socket, { type: "auth_challenge", username, challenge: b64e(nonce) });
+        reply({ type: "auth_challenge", username, challenge: b64e(nonce) });
         return;
       }
 
       if (ftype === "auth_verify") {
+        if (!checkIpAuthLimit(peerIp)) {
+          reply({
+            type: "error",
+            code: "RATE_LIMITED",
+            message: "Terlalu banyak percobaan login gagal dari IP ini. Coba lagi nanti.",
+          });
+          socket.end();
+          return;
+        }
         if (!pending || pending.mode !== "auth" || Date.now() > pending.expiresAt) {
           pending = null;
-          sendFrame(socket, { type: "error", code: "CHALLENGE_EXPIRED", message: "Challenge login tidak valid atau kadaluarsa." });
+          reply({ type: "error", code: "CHALLENGE_EXPIRED", message: "Challenge login tidak valid atau kadaluarsa." });
           return;
         }
         const chal = pending;
@@ -889,7 +1109,7 @@ const server = tls.createServer(
           if (username !== chal.username) throw new Error("Username mismatch.");
           sig = b64d(String(frame.signature));
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: err.message });
           return;
         }
 
@@ -899,8 +1119,9 @@ const server = tls.createServer(
           !ed25519Verify(b64d(userRow.identity_pub), sig, authChallengePayload(username, chal.nonce))
         ) {
           authFailures += 1;
-          sendFrame(socket, { type: "error", code: "AUTH_FAILED", message: "Signature Ed25519 tidak cocok! Login ditolak." });
-          if (authFailures >= MAX_AUTH_FAILURES) socket.end();
+          recordIpAuthFail(peerIp);
+          reply({ type: "error", code: "AUTH_FAILED", message: "Signature Ed25519 tidak cocok! Login ditolak." });
+          if (authFailures >= MAX_AUTH_FAILURES || !checkIpAuthLimit(peerIp)) socket.end();
           return;
         }
 
@@ -911,12 +1132,14 @@ const server = tls.createServer(
         }
 
         authedUser = username;
+        clearPreAuthTimer();
         online.set(username, socket);
         log(`Authenticated '${username}' via Ed25519 over ${tlsVer}`);
-        sendFrame(socket, {
+        reply({
           type: "auth_ok",
           username,
-          online_users: Array.from(online.keys()).sort(),
+          online_users: visibleOnlineUsers(username),
+          req_id_supported: true,
         });
         broadcastPresence(username, true);
         flushOffline(username, socket);
@@ -924,17 +1147,17 @@ const server = tls.createServer(
       }
 
       if (!authedUser) {
-        sendFrame(socket, { type: "error", code: "UNAUTHENTICATED", message: "Silakan login terlebih dahulu." });
+        reply({ type: "error", code: "UNAUTHENTICATED", message: "Silakan login terlebih dahulu." });
         return;
       }
 
       // ---- Authenticated DM & Directory ----
       if (ftype === "list_users") {
-        const users = storage
-          .listUsernames()
-          .filter((u) => u !== authedUser)
-          .map((u) => ({ username: u, online: online.has(u) }));
-        sendFrame(socket, { type: "users_list", users });
+        const visible = privateDirectory
+          ? Array.from(storage.getSharedPeers(authedUser)).sort()
+          : storage.listUsernames().filter((u) => u !== authedUser);
+        const users = visible.map((u) => ({ username: u, online: online.has(u) }));
+        reply({ type: "users_list", users });
         return;
       }
 
@@ -943,45 +1166,50 @@ const server = tls.createServer(
         try {
           target = normalizeUsername(frame.username);
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_USERNAME", message: err.message });
+          reply({ type: "error", code: "BAD_USERNAME", message: err.message });
           return;
         }
         const row = storage.getUser(target);
         if (!row) {
-          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `User '${target}' tidak ditemukan.` });
+          reply({ type: "error", code: "USER_NOT_FOUND", message: `User '${target}' tidak ditemukan.` });
           return;
         }
-        sendFrame(socket, {
+        const canSeeOnline = !privateDirectory || storage.getSharedPeers(authedUser).has(target);
+        reply({
           type: "bundle",
           username: row.username,
           identity_pub: row.identity_pub,
           signed_prekey_pub: row.signed_prekey_pub,
           signed_prekey_sig: row.signed_prekey_sig,
-          online: online.has(target),
+          online: canSeeOnline ? online.has(target) : false,
         });
         return;
       }
 
       if (ftype === "send_msg") {
+        if (!checkAndRecordUserMsgRate(authedUser)) {
+          reply({ type: "error", code: "RATE_LIMITED", message: "Terlalu banyak pesan per detik. Tunggu sebentar." });
+          return;
+        }
         let target;
         try {
           target = normalizeUsername(frame.to);
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: err.message });
           return;
         }
         const envelope = frame.envelope;
         const clientMsgId = String(frame.client_msg_id || "");
         if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: "Envelope must be an object." });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: "Envelope must be an object." });
           return;
         }
         if (target === authedUser) {
-          sendFrame(socket, { type: "error", code: "INVALID_TARGET", message: "Tidak bisa kirim pesan ke diri sendiri." });
+          reply({ type: "error", code: "INVALID_TARGET", message: "Tidak bisa kirim pesan ke diri sendiri." });
           return;
         }
         if (!storage.userExists(target)) {
-          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `Penerima '${target}' tidak terdaftar.` });
+          reply({ type: "error", code: "USER_NOT_FOUND", message: `Penerima '${target}' tidak terdaftar.` });
           return;
         }
 
@@ -994,9 +1222,17 @@ const server = tls.createServer(
           if (!delivered) online.delete(target);
         }
         if (!delivered) {
-          storage.enqueueOffline({ recipient: target, sender: authedUser, envelope, kind: "dm" });
+          const queued = storage.enqueueOffline({ recipient: target, sender: authedUser, envelope, kind: "dm" });
+          if (!queued) {
+            reply({
+              type: "error",
+              code: "OFFLINE_QUEUE_FULL",
+              message: `Antrean offline '@${target}' penuh (maks ${MAX_OFFLINE_PER_USER} pesan).`,
+            });
+            return;
+          }
         }
-        sendFrame(socket, {
+        reply({
           type: "send_ack",
           to: target,
           client_msg_id: clientMsgId,
@@ -1012,21 +1248,21 @@ const server = tls.createServer(
         try {
           gid = normalizeGroupId(frame.group_id);
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_GROUP", message: err.message });
+          reply({ type: "error", code: "BAD_GROUP", message: err.message });
           return;
         }
-        const [ok, res] = storage.createGroup(gid, authedUser);
+        const [ok, errCode, res] = storage.createGroup(gid, authedUser);
         if (!ok) {
-          sendFrame(socket, { type: "error", code: "GROUP_EXISTS", message: String(res) });
+          reply({ type: "error", code: errCode, message: String(res) });
           return;
         }
         log(`Created E2EE group '#${gid}' by @${authedUser}`);
-        sendFrame(socket, { type: "group_info", ...res });
+        reply({ type: "group_info", ...res });
         return;
       }
 
       if (ftype === "group_list") {
-        sendFrame(socket, { type: "groups_list", groups: storage.listUserGroups(authedUser) });
+        reply({ type: "groups_list", groups: storage.listUserGroups(authedUser) });
         return;
       }
 
@@ -1035,19 +1271,19 @@ const server = tls.createServer(
         try {
           gid = normalizeGroupId(frame.group_id);
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_GROUP", message: err.message });
+          reply({ type: "error", code: "BAD_GROUP", message: err.message });
           return;
         }
         const info = storage.getGroup(gid);
         if (!info || !info.members.includes(authedUser)) {
-          sendFrame(socket, {
+          reply({
             type: "error",
             code: "GROUP_NOT_FOUND",
             message: `Grup '#${gid}' tidak ditemukan atau kamu bukan anggota.`,
           });
           return;
         }
-        sendFrame(socket, { type: "group_info", ...info });
+        reply({ type: "group_info", ...info });
         return;
       }
 
@@ -1057,20 +1293,25 @@ const server = tls.createServer(
           gid = normalizeGroupId(frame.group_id);
           target = normalizeUsername(frame.username);
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: err.message });
           return;
         }
         const info = storage.getGroup(gid);
-        if (!info || authedUser !== info.owner) {
-          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: `Hanya owner grup '#${gid}' yang boleh menambah anggota.` });
+        // Security Fix #1 (defense-in-depth): owner MUST also be an active group member!
+        if (!info || authedUser !== info.owner || !info.members.includes(authedUser)) {
+          reply({ type: "error", code: "FORBIDDEN", message: `Hanya owner grup '#${gid}' yang boleh menambah anggota.` });
           return;
         }
         if (!storage.userExists(target)) {
-          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `User '@${target}' belum terdaftar.` });
+          reply({ type: "error", code: "USER_NOT_FOUND", message: `User '@${target}' belum terdaftar.` });
+          return;
+        }
+        if (!info.members.includes(target) && info.members.length >= MAX_GROUP_MEMBERS) {
+          reply({ type: "error", code: "GROUP_FULL", message: `Grup '#${gid}' sudah penuh (maks ${MAX_GROUP_MEMBERS} anggota).` });
           return;
         }
         const updated = storage.addGroupMember(gid, target);
-        sendFrame(socket, { type: "group_info", ...updated });
+        reply({ type: "group_info", ...updated });
         const ev = {
           type: "group_event",
           event: "member_added",
@@ -1094,24 +1335,24 @@ const server = tls.createServer(
           gid = normalizeGroupId(frame.group_id);
           target = normalizeUsername(frame.username);
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: err.message });
           return;
         }
         const info = storage.getGroup(gid);
         if (!info || !info.members.includes(authedUser)) {
-          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: `Kamu bukan anggota grup '#${gid}'.` });
+          reply({ type: "error", code: "FORBIDDEN", message: `Kamu bukan anggota grup '#${gid}'.` });
           return;
         }
         if (target !== authedUser && authedUser !== info.owner) {
-          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: "Hanya owner grup yang bisa kick anggota lain." });
+          reply({ type: "error", code: "FORBIDDEN", message: "Hanya owner grup yang bisa kick anggota lain." });
           return;
         }
         if (!info.members.includes(target)) {
-          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `@${target} bukan anggota grup '#${gid}'.` });
+          reply({ type: "error", code: "USER_NOT_FOUND", message: `@${target} bukan anggota grup '#${gid}'.` });
           return;
         }
         const updated = storage.removeGroupMember(gid, target);
-        sendFrame(socket, {
+        reply({
           type: "group_removed_ok",
           group_id: gid,
           target,
@@ -1136,22 +1377,26 @@ const server = tls.createServer(
       }
 
       if (ftype === "send_group_msg") {
+        if (!checkAndRecordUserMsgRate(authedUser)) {
+          reply({ type: "error", code: "RATE_LIMITED", message: "Terlalu banyak pesan per detik. Tunggu sebentar." });
+          return;
+        }
         let gid;
         try {
           gid = normalizeGroupId(frame.group_id);
         } catch (err) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: err.message });
           return;
         }
         const envelope = frame.envelope;
         const clientMsgId = String(frame.client_msg_id || "");
         if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
-          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: "Envelope must be an object." });
+          reply({ type: "error", code: "BAD_PAYLOAD", message: "Envelope must be an object." });
           return;
         }
         const info = storage.getGroup(gid);
         if (!info || !info.members.includes(authedUser)) {
-          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: `Kamu bukan anggota aktif grup '#${gid}'.` });
+          reply({ type: "error", code: "FORBIDDEN", message: `Kamu bukan anggota aktif grup '#${gid}'.` });
           return;
         }
         const ts = Date.now() / 1000;
@@ -1165,6 +1410,7 @@ const server = tls.createServer(
         };
         let deliveredCount = 0;
         let queuedCount = 0;
+        let droppedCount = 0;
         for (const m of info.members) {
           if (m === authedUser) continue;
           const sock = online.get(m);
@@ -1175,31 +1421,44 @@ const server = tls.createServer(
             else deliveredCount += 1;
           }
           if (!sent) {
-            storage.enqueueOffline({ recipient: m, sender: authedUser, envelope, kind: "group", groupId: gid });
-            queuedCount += 1;
+            const okQ = storage.enqueueOffline({
+              recipient: m,
+              sender: authedUser,
+              envelope,
+              kind: "group",
+              groupId: gid,
+            });
+            if (okQ) queuedCount += 1;
+            else droppedCount += 1;
           }
         }
-        sendFrame(socket, {
+        reply({
           type: "send_ack",
           group_id: gid,
           client_msg_id: clientMsgId,
-          status: queuedCount === 0 ? "delivered" : "partial_offline",
+          status: queuedCount === 0 && droppedCount === 0 ? "delivered" : "partial_offline",
           delivered_count: deliveredCount,
           queued_count: queuedCount,
+          dropped_count: droppedCount,
           ts,
         });
         return;
       }
 
       if (ftype === "ping") {
-        sendFrame(socket, { type: "pong", ts: Date.now() / 1000 });
+        reply({ type: "pong", ts: Date.now() / 1000 });
         return;
       }
 
-      sendFrame(socket, { type: "error", code: "UNKNOWN_TYPE", message: `Unknown frame type: ${ftype}` });
+      reply({ type: "error", code: "UNKNOWN_TYPE", message: `Unknown frame type: ${ftype}` });
     };
 
     socket.on("data", (chunk) => {
+      // Security Fix #4: Hard cap rxBuf BEFORE concat to prevent memory exhaustion DoS
+      if (rxBuf.length + chunk.length > MAX_FRAME_BYTES + 4096) {
+        socket.destroy();
+        return;
+      }
       rxBuf = Buffer.concat([rxBuf, chunk]);
       while (rxBuf.length >= 4) {
         const len = rxBuf.readUInt32BE(0);
@@ -1218,10 +1477,26 @@ const server = tls.createServer(
           return;
         }
         handleFrame(frame);
+        if (socket.destroyed) return;
+      }
+      clearPartialTimer();
+      if (rxBuf.length > 0 && !socket.destroyed) {
+        partialFrameTimer = setTimeout(() => {
+          if (rxBuf.length > 0 && !socket.destroyed) socket.destroy();
+        }, PARTIAL_FRAME_TIMEOUT_MS);
       }
     });
 
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearPreAuthTimer();
+      clearPartialTimer();
+      if (!isIpExempt(peerIp)) {
+        const cur = (ipConns.get(peerIpClean) || 0) - 1;
+        if (cur <= 0) ipConns.delete(peerIpClean);
+        else ipConns.set(peerIpClean, cur);
+      }
       if (authedUser && online.get(authedUser) === socket) {
         online.delete(authedUser);
         log(`Disconnected '${authedUser}'`);
@@ -1293,6 +1568,15 @@ function startAdminConsole() {
       }
       return;
     }
+    if (cmd === "private_mode") {
+      if (parts[1] && ["on", "off"].includes(parts[1].toLowerCase())) {
+        privateDirectory = parts[1].toLowerCase() === "on";
+        log(`Private Directory/Presence: ${privateDirectory ? "ON (hanya sesama grup)" : "OFF (direktori terbuka)"}`);
+      } else {
+        log(`Usage: private_mode on|off (sekarang: ${privateDirectory ? "ON" : "OFF"})`);
+      }
+      return;
+    }
     if (cmd === "deluser" && parts[1]) {
       try {
         const u = normalizeUsername(parts[1]);
@@ -1302,15 +1586,30 @@ function startAdminConsole() {
           sock.end();
           online.delete(u);
         }
-        const ok = storage.deleteUser(u);
-        log(`Delete user @${u}: ${ok ? "OK (device lock unlocked)" : "NOT FOUND"}`);
+        const { deleted, affectedGroups } = storage.deleteUser(u);
+        for (const g of affectedGroups) {
+          const ev = {
+            type: "group_event",
+            event: "member_removed",
+            group_id: g.group_id,
+            actor: "admin",
+            target: u,
+            owner: g.owner,
+            members: g.members,
+          };
+          for (const m of g.members) {
+            const ms = online.get(m);
+            if (ms && !sendFrame(ms, ev)) online.delete(m);
+          }
+        }
+        log(`Delete user @${u}: ${deleted ? `OK (device lock unlocked, ${affectedGroups.length} groups updated)` : "NOT FOUND"}`);
       } catch (err) {
         log(err.message);
       }
       return;
     }
     if (cmd === "help") {
-      log("Commands: invite_mode on/off | invite [n] | invites | users | deluser <user> | groups | revoke <CODE> | help");
+      log("Commands: invite_mode on/off | private_mode on/off | invite [n] | invites | users | deluser <user> | groups | revoke <CODE> | help");
       return;
     }
     log(`Unknown command '${cmd}'. Ketik 'help'.`);

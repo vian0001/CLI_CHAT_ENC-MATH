@@ -9,7 +9,7 @@ import struct
 from typing import Any
 
 PROTOCOL_VERSION = 1
-MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB safety cap against DoS OOM
+MAX_FRAME_BYTES = 128 * 1024  # 128 KiB safety cap against DoS OOM / disk exhaustion
 USERNAME_RE = re.compile(r"^[a-z0-9_.-]{3,24}$")
 GROUP_ID_RE = re.compile(r"^[a-z0-9_-]{2,24}$")
 DEVICE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")

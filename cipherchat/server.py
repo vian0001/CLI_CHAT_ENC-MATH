@@ -50,6 +50,15 @@ CHALLENGE_TTL_SEC = 30.0
 MAX_AUTH_FAILURES = 5
 IP_REG_WINDOW_SEC = 3600.0
 IP_REG_MAX_PER_WINDOW = 6
+IP_AUTH_FAIL_WINDOW_SEC = 300.0
+IP_AUTH_FAIL_MAX = 15
+USER_MSG_WINDOW_SEC = 10.0
+USER_MSG_MAX_PER_WINDOW = 60
+MAX_OFFLINE_PER_USER = 500
+MAX_GROUPS_PER_USER = 20
+MAX_GROUP_MEMBERS = 100
+MAX_CONNS_PER_IP = 32
+PRE_AUTH_TIMEOUT_SEC = 20.0
 
 
 @dataclass
@@ -65,9 +74,19 @@ class PendingChallenge:
 class RelayStorage:
     """SQLite directory for users, optional single-use invites, E2EE groups, and FIFO offline queue."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        max_offline_per_user: int = MAX_OFFLINE_PER_USER,
+        max_groups_per_user: int = MAX_GROUPS_PER_USER,
+        max_group_members: int = MAX_GROUP_MEMBERS,
+    ) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
+        self.max_offline_per_user = max_offline_per_user
+        self.max_groups_per_user = max_groups_per_user
+        self.max_group_members = max_group_members
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -141,6 +160,23 @@ class RelayStorage:
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_offline_recipient ON offline_queue(recipient, id)"
             )
+            # Self-heal any legacy ghost group owners (where owner is no longer in group_members)
+            g_rows = self.conn.execute("SELECT group_id, owner FROM groups").fetchall()
+            for gr in g_rows:
+                gid = str(gr["group_id"])
+                owner = str(gr["owner"])
+                m_rows = self.conn.execute(
+                    "SELECT username FROM group_members WHERE group_id = ? ORDER BY joined_at ASC, username ASC",
+                    (gid,),
+                ).fetchall()
+                members = [str(r["username"]) for r in m_rows]
+                if not members:
+                    self.conn.execute("DELETE FROM groups WHERE group_id = ?", (gid,))
+                elif owner not in members:
+                    self.conn.execute(
+                        "UPDATE groups SET owner = ? WHERE group_id = ?",
+                        (members[0], gid),
+                    )
 
     # ---- Invite Management ----
 
@@ -211,15 +247,54 @@ class RelayStorage:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def delete_user(self, username: str) -> bool:
+    def delete_user(self, username: str) -> tuple[bool, list[dict[str, Any]]]:
+        """Delete user and transfer/delete any groups they belonged to or owned (prevents Ghost Owner)."""
+        affected_groups: list[dict[str, Any]] = []
         with self.conn:
+            gids = [
+                str(r["group_id"])
+                for r in self.conn.execute(
+                    """
+                    SELECT group_id FROM group_members WHERE username = ?
+                    UNION
+                    SELECT group_id FROM groups WHERE owner = ?
+                    """,
+                    (username, username),
+                ).fetchall()
+            ]
             self.conn.execute("DELETE FROM group_members WHERE username = ?", (username,))
+            for gid in gids:
+                g_row = self.conn.execute(
+                    "SELECT owner FROM groups WHERE group_id = ?", (gid,)
+                ).fetchone()
+                if not g_row:
+                    continue
+                rem = [
+                    str(r["username"])
+                    for r in self.conn.execute(
+                        "SELECT username FROM group_members WHERE group_id = ? ORDER BY joined_at ASC, username ASC",
+                        (gid,),
+                    ).fetchall()
+                ]
+                if not rem:
+                    self.conn.execute("DELETE FROM groups WHERE group_id = ?", (gid,))
+                    affected_groups.append({"group_id": gid, "owner": "", "members": []})
+                else:
+                    new_owner = str(g_row["owner"])
+                    if new_owner == username or new_owner not in rem:
+                        new_owner = rem[0]
+                        self.conn.execute(
+                            "UPDATE groups SET owner = ? WHERE group_id = ?",
+                            (new_owner, gid),
+                        )
+                    affected_groups.append({"group_id": gid, "owner": new_owner, "members": rem})
+
             self.conn.execute(
                 "DELETE FROM offline_queue WHERE recipient = ? OR sender = ?",
                 (username, username),
             )
             cur = self.conn.execute("DELETE FROM users WHERE username = ?", (username,))
-            return cur.rowcount > 0
+            return cur.rowcount > 0, affected_groups
 
     def register_user_once(
         self,
@@ -292,7 +367,31 @@ class RelayStorage:
 
     # ---- Group Membership Directory (Zero-Knowledge: No Group Keys!) ----
 
-    def create_group(self, group_id: str, owner: str) -> tuple[bool, dict[str, Any] | str]:
+    def count_groups_owned(self, owner: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM groups WHERE owner = ?", (owner,)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def get_shared_peers(self, username: str) -> set[str]:
+        rows = self.conn.execute(
+            """
+            SELECT DISTINCT gm2.username
+            FROM group_members gm1
+            JOIN group_members gm2 ON gm1.group_id = gm2.group_id
+            WHERE gm1.username = ? AND gm2.username != ?
+            """,
+            (username, username),
+        ).fetchall()
+        return {str(r["username"]) for r in rows}
+
+    def create_group(self, group_id: str, owner: str) -> tuple[bool, str, dict[str, Any] | str]:
+        if self.count_groups_owned(owner) >= self.max_groups_per_user:
+            return (
+                False,
+                "GROUP_LIMIT_REACHED",
+                f"Batas maksimal {self.max_groups_per_user} grup per user telah tercapai.",
+            )
         now = time.time()
         try:
             with self.conn:
@@ -304,9 +403,9 @@ class RelayStorage:
                     "INSERT INTO group_members (group_id, username, joined_at) VALUES (?, ?, ?)",
                     (group_id, owner, now),
                 )
-            return True, {"group_id": group_id, "owner": owner, "members": [owner]}
+            return True, "OK", {"group_id": group_id, "owner": owner, "members": [owner]}
         except sqlite3.IntegrityError:
-            return False, f"Grup '#{group_id}' sudah ada. Pilih nama grup lain."
+            return False, "GROUP_EXISTS", f"Grup '#{group_id}' sudah ada. Pilih nama grup lain."
 
     def get_group(self, group_id: str) -> dict[str, Any] | None:
         g = self.conn.execute(
@@ -394,8 +493,16 @@ class RelayStorage:
         envelope: dict[str, Any],
         kind: str = "dm",
         group_id: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Enqueue offline ciphertext with strict per-recipient quota (anti-disk-exhaustion DoS)."""
         with self.conn:
+            cnt = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM offline_queue WHERE recipient = ?", (recipient,)
+                ).fetchone()[0]
+            )
+            if cnt >= self.max_offline_per_user:
+                return False
             self.conn.execute(
                 """
                 INSERT INTO offline_queue (recipient, sender, kind, group_id, envelope_json, queued_at)
@@ -410,6 +517,7 @@ class RelayStorage:
                     time.time(),
                 ),
             )
+        return True
 
     def pop_offline_messages(self, recipient: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -455,6 +563,14 @@ class RelayServer:
         quiet: bool = False,
         enable_admin_console: bool = False,
         require_invite: bool | None = None,
+        private_directory: bool | None = None,
+        max_offline_per_user: int | None = None,
+        max_groups_per_user: int | None = None,
+        user_msg_max_per_window: int | None = None,
+        ip_auth_fail_max: int | None = None,
+        max_conns_per_ip: int | None = None,
+        pre_auth_timeout_sec: float | None = None,
+        enforce_loopback_limits: bool | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -467,7 +583,54 @@ class RelayServer:
         else:
             self.require_invite = require_invite
 
-        self.storage = RelayStorage(self.data_dir / "relay.db")
+        if private_directory is None:
+            env_priv = os.environ.get("PRIVATE_DIRECTORY", "0").strip().lower()
+            self.private_directory = env_priv in ("1", "true", "yes", "on")
+        else:
+            self.private_directory = private_directory
+
+        if enforce_loopback_limits is None:
+            env_lb = os.environ.get("ENFORCE_LOOPBACK_LIMITS", "0").strip().lower()
+            self.enforce_loopback_limits = env_lb in ("1", "true", "yes", "on")
+        else:
+            self.enforce_loopback_limits = enforce_loopback_limits
+
+        self.max_offline_per_user = (
+            max_offline_per_user
+            if max_offline_per_user is not None
+            else int(os.environ.get("MAX_OFFLINE_PER_USER", str(MAX_OFFLINE_PER_USER)))
+        )
+        self.max_groups_per_user = (
+            max_groups_per_user
+            if max_groups_per_user is not None
+            else int(os.environ.get("MAX_GROUPS_PER_USER", str(MAX_GROUPS_PER_USER)))
+        )
+        self.user_msg_max_per_window = (
+            user_msg_max_per_window
+            if user_msg_max_per_window is not None
+            else int(os.environ.get("USER_MSG_MAX_PER_WINDOW", str(USER_MSG_MAX_PER_WINDOW)))
+        )
+        self.ip_auth_fail_max = (
+            ip_auth_fail_max
+            if ip_auth_fail_max is not None
+            else int(os.environ.get("IP_AUTH_FAIL_MAX", str(IP_AUTH_FAIL_MAX)))
+        )
+        self.max_conns_per_ip = (
+            max_conns_per_ip
+            if max_conns_per_ip is not None
+            else int(os.environ.get("MAX_CONNS_PER_IP", str(MAX_CONNS_PER_IP)))
+        )
+        self.pre_auth_timeout_sec = (
+            pre_auth_timeout_sec
+            if pre_auth_timeout_sec is not None
+            else float(os.environ.get("PRE_AUTH_TIMEOUT_SEC", str(PRE_AUTH_TIMEOUT_SEC)))
+        )
+
+        self.storage = RelayStorage(
+            self.data_dir / "relay.db",
+            max_offline_per_user=self.max_offline_per_user,
+            max_groups_per_user=self.max_groups_per_user,
+        )
         self.cert_path = self.data_dir / "tls_cert.pem"
         self.key_path = self.data_dir / "tls_key.pem"
         hosts = list(extra_tls_hosts or [])
@@ -481,6 +644,9 @@ class RelayServer:
 
         self.online: dict[str, asyncio.StreamWriter] = {}
         self._ip_reg_times: dict[str, list[float]] = defaultdict(list)
+        self._ip_auth_fails: dict[str, list[float]] = defaultdict(list)
+        self._ip_conns: dict[str, int] = defaultdict(int)
+        self._user_msg_times: dict[str, list[float]] = defaultdict(list)
         self._server: asyncio.AbstractServer | None = None
         self._console_task: asyncio.Task[None] | None = None
 
@@ -492,8 +658,13 @@ class RelayServer:
     def create_invite(self, code: str | None = None) -> str:
         return self.storage.create_invite(code)
 
+    def _is_ip_exempt(self, ip: str) -> bool:
+        if self.enforce_loopback_limits:
+            return not bool(ip)
+        return ip in ("127.0.0.1", "::1", "localhost", "")
+
     def _check_ip_rate_limit(self, ip: str) -> bool:
-        if ip in ("127.0.0.1", "::1", "localhost", ""):
+        if self._is_ip_exempt(ip):
             return True
         now = time.time()
         recent = [t for t in self._ip_reg_times[ip] if now - t < IP_REG_WINDOW_SEC]
@@ -501,8 +672,36 @@ class RelayServer:
         return len(recent) < IP_REG_MAX_PER_WINDOW
 
     def _record_ip_registration(self, ip: str) -> None:
-        if ip not in ("127.0.0.1", "::1", "localhost", ""):
+        if not self._is_ip_exempt(ip):
             self._ip_reg_times[ip].append(time.time())
+
+    def _check_ip_auth_limit(self, ip: str) -> bool:
+        if self._is_ip_exempt(ip):
+            return True
+        now = time.time()
+        recent = [t for t in self._ip_auth_fails[ip] if now - t < IP_AUTH_FAIL_WINDOW_SEC]
+        self._ip_auth_fails[ip] = recent
+        return len(recent) < self.ip_auth_fail_max
+
+    def _record_ip_auth_failure(self, ip: str) -> None:
+        if not self._is_ip_exempt(ip):
+            self._ip_auth_fails[ip].append(time.time())
+
+    def _check_and_record_user_msg_rate(self, username: str) -> bool:
+        now = time.time()
+        recent = [t for t in self._user_msg_times[username] if now - t < USER_MSG_WINDOW_SEC]
+        if len(recent) >= self.user_msg_max_per_window:
+            self._user_msg_times[username] = recent
+            return False
+        recent.append(now)
+        self._user_msg_times[username] = recent
+        return True
+
+    def _visible_online_users(self, username: str) -> list[str]:
+        if not self.private_directory:
+            return sorted(self.online.keys())
+        peers = self.storage.get_shared_peers(username)
+        return sorted(u for u in self.online.keys() if u == username or u in peers)
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(
@@ -578,19 +777,53 @@ class RelayServer:
                     self._log(f"Revoke {code}: {'OK' if ok else 'NOT FOUND / ALREADY USED'}")
                 except ProtocolError as exc:
                     self._log(str(exc))
+            elif cmd == "private_mode":
+                if len(parts) > 1 and parts[1].lower() in ("on", "off"):
+                    self.private_directory = parts[1].lower() == "on"
+                    self._log(
+                        f"Private Directory/Presence: {'ON (hanya sesama grup)' if self.private_directory else 'OFF (direktori terbuka)'}"
+                    )
+                else:
+                    self._log(f"Usage: private_mode on|off (sekarang: {'ON' if self.private_directory else 'OFF'})")
             elif cmd == "deluser" and len(parts) > 1:
                 try:
                     u = normalize_username(parts[1])
                     w = self.online.pop(u, None)
                     if w is not None:
+                        try:
+                            await send_frame(
+                                w,
+                                {"type": "error", "code": "ACCOUNT_REMOVED", "message": "Akun dihapus oleh admin."},
+                            )
+                        except Exception:
+                            pass
                         w.close()
-                    ok = self.storage.delete_user(u)
-                    self._log(f"Delete user @{u}: {'OK (device lock unlocked)' if ok else 'NOT FOUND'}")
+                    ok, affected = self.storage.delete_user(u)
+                    for g in affected:
+                        ev = {
+                            "type": "group_event",
+                            "event": "member_removed",
+                            "group_id": g["group_id"],
+                            "actor": "admin",
+                            "target": u,
+                            "owner": g["owner"],
+                            "members": g["members"],
+                        }
+                        for m in g["members"]:
+                            mw = self.online.get(m)
+                            if mw is not None:
+                                try:
+                                    await send_frame(mw, ev)
+                                except Exception:
+                                    self.online.pop(m, None)
+                    self._log(
+                        f"Delete user @{u}: {'OK (device lock unlocked, ' + str(len(affected)) + ' groups updated)' if ok else 'NOT FOUND'}"
+                    )
                 except ProtocolError as exc:
                     self._log(str(exc))
             elif cmd == "help":
                 self._log(
-                    "Commands: invite_mode on/off | invite [n] | invites | users | deluser <user> | groups | revoke <CODE> | help"
+                    "Commands: invite_mode on/off | private_mode on/off | invite [n] | invites | users | deluser <user> | groups | revoke <CODE> | help"
                 )
             else:
                 self._log(f"Unknown command: {cmd}. Ketik 'help'.")
@@ -617,9 +850,12 @@ class RelayServer:
 
     async def _broadcast_presence(self, username: str, online: bool) -> None:
         frame = {"type": "presence", "username": username, "online": online}
+        allowed = self.storage.get_shared_peers(username) if self.private_directory else None
         dead: list[str] = []
         for u, w in list(self.online.items()):
             if u == username:
+                continue
+            if allowed is not None and u not in allowed:
                 continue
             try:
                 await send_frame(w, frame)
@@ -663,18 +899,52 @@ class RelayServer:
     ) -> None:
         peer = writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        if not self._is_ip_exempt(peer_ip):
+            if self._ip_conns[peer_ip] >= self.max_conns_per_ip:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+                return
+            self._ip_conns[peer_ip] += 1
+
         ssl_obj = writer.get_extra_info("ssl_object")
         tls_ver = ssl_obj.version() if ssl_obj else "unknown"
         authed_user: str | None = None
         pending: PendingChallenge | None = None
         auth_failures = 0
+        pre_auth_deadline = time.monotonic() + self.pre_auth_timeout_sec
 
         try:
             while True:
-                frame = await recv_frame(reader)
+                if authed_user is None:
+                    rem_timeout = pre_auth_deadline - time.monotonic()
+                    if rem_timeout <= 0:
+                        break
+                    try:
+                        frame = await asyncio.wait_for(recv_frame(reader), timeout=rem_timeout)
+                    except asyncio.TimeoutError:
+                        break
+                else:
+                    frame = await recv_frame(reader)
                 if frame is None:
                     break
                 ftype = str(frame.get("type", ""))
+                raw_req_id = frame.get("req_id")
+                req_id = (
+                    raw_req_id
+                    if isinstance(raw_req_id, str) and 1 <= len(raw_req_id) <= 64
+                    else None
+                )
+
+                async def send_reply(payload: dict[str, Any]) -> None:
+                    if req_id is not None:
+                        out = dict(payload)
+                        out["req_id"] = req_id
+                        await send_frame(writer, out)
+                    else:
+                        await send_frame(writer, payload)
 
                 # ---- Register (1 Device = 1 Account; Invite optional unless invite_mode ON) ----
                 if ftype == "register_begin":
@@ -684,58 +954,53 @@ class RelayServer:
                         raw_inv = str(frame.get("invite_code", "") or "").strip()
                         invite_code = normalize_invite_code(raw_inv) if raw_inv else ""
                     except ProtocolError as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
                         continue
 
                     if not self._check_ip_rate_limit(peer_ip):
-                        await send_frame(
-                            writer,
+                        await send_reply(
                             {
                                 "type": "error",
                                 "code": "RATE_LIMITED",
                                 "message": "Terlalu banyak percobaan daftar dari jaringan ini. Coba lagi nanti.",
-                            },
+                            }
                         )
                         continue
 
                     if self.require_invite:
                         if not invite_code:
-                            await send_frame(
-                                writer,
+                            await send_reply(
                                 {
                                     "type": "error",
                                     "code": "INVITE_REQUIRED",
                                     "message": "Server dalam mode Invite-Only. Masukkan Kode Invite dari admin.",
-                                },
+                                }
                             )
                             continue
                         if not self.storage.is_invite_valid(invite_code):
-                            await send_frame(
-                                writer,
+                            await send_reply(
                                 {
                                     "type": "error",
                                     "code": "INVALID_INVITE",
                                     "message": "Kode invite tidak valid atau sudah terpakai (1x pakai).",
-                                },
+                                }
                             )
                             self._log(f"Rejected invalid invite for '{username}' from {peer}")
                             continue
 
                     if self.storage.device_exists(device_hash):
-                        await send_frame(
-                            writer,
+                        await send_reply(
                             {
                                 "type": "error",
                                 "code": "DEVICE_ALREADY_REGISTERED",
                                 "message": "Device ini sudah pernah mendaftar akun (limit 1 device = 1 akun). Gunakan Login.",
-                            },
+                            }
                         )
                         self._log(f"Blocked 2nd account on locked device {device_hash[:12]}... from {peer}")
                         continue
 
                     if self.storage.user_exists(username):
-                        await send_frame(
-                            writer,
+                        await send_reply(
                             {
                                 "type": "error",
                                 "code": "ALREADY_REGISTERED",
@@ -743,7 +1008,7 @@ class RelayServer:
                                     f"Username '{username}' sudah terdaftar (limit 1x register per akun). "
                                     "Login dengan vault key asli."
                                 ),
-                            },
+                            }
                         )
                         self._log(f"Blocked duplicate register attempt for '{username}' from {peer}")
                         continue
@@ -757,22 +1022,20 @@ class RelayServer:
                         device_hash=device_hash,
                         invite_code=invite_code,
                     )
-                    await send_frame(
-                        writer,
+                    await send_reply(
                         {
                             "type": "register_challenge",
                             "username": username,
                             "challenge": b64e(nonce),
-                        },
+                        }
                     )
                     continue
 
                 if ftype == "register_complete":
                     if pending is None or pending.mode != "register" or time.time() > pending.expires_at:
                         pending = None
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "CHALLENGE_EXPIRED", "message": "Challenge register tidak valid atau kadaluarsa."},
+                        await send_reply(
+                            {"type": "error", "code": "CHALLENGE_EXPIRED", "message": "Challenge register tidak valid atau kadaluarsa."}
                         )
                         continue
 
@@ -801,7 +1064,7 @@ class RelayServer:
                         if len(ik_pub) != 32 or len(spk_pub) != 32:
                             raise ProtocolError("Invalid key length (must be 32 bytes).")
                     except Exception as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
                         continue
 
                     if not ed25519_verify(
@@ -809,16 +1072,14 @@ class RelayServer:
                         proof_sig,
                         register_proof_payload(username, chal.nonce, spk_pub, device_hash, invite_code),
                     ):
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "INVALID_PROOF", "message": "Proof-of-possession signature invalid."},
+                        await send_reply(
+                            {"type": "error", "code": "INVALID_PROOF", "message": "Proof-of-possession signature invalid."}
                         )
                         continue
 
                     if not ed25519_verify(ik_pub, spk_sig, spk_sign_payload(username, spk_pub)):
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "INVALID_SPK_SIG", "message": "Signed PreKey signature invalid."},
+                        await send_reply(
+                            {"type": "error", "code": "INVALID_SPK_SIG", "message": "Signed PreKey signature invalid."}
                         )
                         continue
 
@@ -832,7 +1093,7 @@ class RelayServer:
                         require_invite=self.require_invite,
                     )
                     if not ok:
-                        await send_frame(writer, {"type": "error", "code": err_code, "message": err_msg})
+                        await send_reply({"type": "error", "code": err_code, "message": err_msg})
                         self._log(f"Rejected register ({err_code}) for '{username}' from {peer}")
                         continue
 
@@ -840,28 +1101,36 @@ class RelayServer:
                     authed_user = username
                     self.online[username] = writer
                     self._log(f"Registered (1x device locked) '{username}' dev={device_hash[:12]}... via {tls_ver}")
-                    await send_frame(
-                        writer,
+                    await send_reply(
                         {
                             "type": "register_ok",
                             "username": username,
-                            "online_users": sorted(self.online.keys()),
-                        },
+                            "online_users": self._visible_online_users(username),
+                            "req_id_supported": True,
+                        }
                     )
                     await self._broadcast_presence(username, True)
                     continue
 
                 # ---- Challenge-Response Login ----
                 if ftype == "auth_begin":
+                    if not self._check_ip_auth_limit(peer_ip):
+                        await send_reply(
+                            {
+                                "type": "error",
+                                "code": "RATE_LIMITED",
+                                "message": "Terlalu banyak percobaan login gagal dari IP ini. Coba lagi nanti.",
+                            }
+                        )
+                        continue
                     try:
                         username = normalize_username(str(frame.get("username", "")))
                     except ProtocolError as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_USERNAME", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_USERNAME", "message": str(exc)})
                         continue
                     if not self.storage.user_exists(username):
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"Akun '{username}' belum terdaftar."},
+                        await send_reply(
+                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"Akun '{username}' belum terdaftar."}
                         )
                         continue
                     nonce = secrets.token_bytes(32)
@@ -871,18 +1140,25 @@ class RelayServer:
                         nonce=nonce,
                         expires_at=time.time() + CHALLENGE_TTL_SEC,
                     )
-                    await send_frame(
-                        writer,
-                        {"type": "auth_challenge", "username": username, "challenge": b64e(nonce)},
+                    await send_reply(
+                        {"type": "auth_challenge", "username": username, "challenge": b64e(nonce)}
                     )
                     continue
 
                 if ftype == "auth_verify":
+                    if not self._check_ip_auth_limit(peer_ip):
+                        await send_reply(
+                            {
+                                "type": "error",
+                                "code": "RATE_LIMITED",
+                                "message": "Terlalu banyak percobaan login gagal dari IP ini. Coba lagi nanti.",
+                            }
+                        )
+                        break
                     if pending is None or pending.mode != "auth" or time.time() > pending.expires_at:
                         pending = None
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "CHALLENGE_EXPIRED", "message": "Challenge login tidak valid atau kadaluarsa."},
+                        await send_reply(
+                            {"type": "error", "code": "CHALLENGE_EXPIRED", "message": "Challenge login tidak valid atau kadaluarsa."}
                         )
                         continue
 
@@ -894,7 +1170,7 @@ class RelayServer:
                             raise ProtocolError("Username mismatch.")
                         sig = b64d(str(frame["signature"]))
                     except Exception as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
                         continue
 
                     user_row = self.storage.get_user(username)
@@ -904,11 +1180,11 @@ class RelayServer:
                         auth_challenge_payload(username, chal.nonce),
                     ):
                         auth_failures += 1
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "AUTH_FAILED", "message": "Signature Ed25519 tidak cocok! Login ditolak."},
+                        self._record_ip_auth_failure(peer_ip)
+                        await send_reply(
+                            {"type": "error", "code": "AUTH_FAILED", "message": "Signature Ed25519 tidak cocok! Login ditolak."}
                         )
-                        if auth_failures >= MAX_AUTH_FAILURES:
+                        if auth_failures >= MAX_AUTH_FAILURES or not self._check_ip_auth_limit(peer_ip):
                             break
                         continue
 
@@ -926,38 +1202,38 @@ class RelayServer:
                     authed_user = username
                     self.online[username] = writer
                     self._log(f"Authenticated '{username}' via Ed25519 over {tls_ver}")
-                    await send_frame(
-                        writer,
+                    await send_reply(
                         {
                             "type": "auth_ok",
                             "username": username,
-                            "online_users": sorted(self.online.keys()),
-                        },
+                            "online_users": self._visible_online_users(username),
+                            "req_id_supported": True,
+                        }
                     )
                     await self._broadcast_presence(username, True)
                     await self._flush_offline(username, writer)
                     continue
 
                 if authed_user is None:
-                    await send_frame(
-                        writer,
-                        {"type": "error", "code": "UNAUTHENTICATED", "message": "Silakan login terlebih dahulu."},
+                    await send_reply(
+                        {"type": "error", "code": "UNAUTHENTICATED", "message": "Silakan login terlebih dahulu."}
                     )
                     continue
 
                 # ---- Authenticated DM & Directory Commands ----
                 if ftype == "list_users":
-                    all_users = self.storage.list_usernames()
-                    await send_frame(
-                        writer,
+                    if self.private_directory:
+                        visible = sorted(self.storage.get_shared_peers(authed_user))
+                    else:
+                        visible = [u for u in self.storage.list_usernames() if u != authed_user]
+                    await send_reply(
                         {
                             "type": "users_list",
                             "users": [
                                 {"username": u, "online": u in self.online}
-                                for u in all_users
-                                if u != authed_user
+                                for u in visible
                             ],
-                        },
+                        }
                     )
                     continue
 
@@ -965,29 +1241,36 @@ class RelayServer:
                     try:
                         target = normalize_username(str(frame.get("username", "")))
                     except ProtocolError as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_USERNAME", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_USERNAME", "message": str(exc)})
                         continue
                     row = self.storage.get_user(target)
                     if not row:
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"User '{target}' tidak ditemukan."},
+                        await send_reply(
+                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"User '{target}' tidak ditemukan."}
                         )
                         continue
-                    await send_frame(
-                        writer,
+                    await send_reply(
                         {
                             "type": "bundle",
                             "username": row["username"],
                             "identity_pub": row["identity_pub"],
                             "signed_prekey_pub": row["signed_prekey_pub"],
                             "signed_prekey_sig": row["signed_prekey_sig"],
-                            "online": target in self.online,
-                        },
+                            "online": (
+                                (target in self.online)
+                                if (not self.private_directory or target in self.storage.get_shared_peers(authed_user))
+                                else False
+                            ),
+                        }
                     )
                     continue
 
                 if ftype == "send_msg":
+                    if not self._check_and_record_user_msg_rate(authed_user):
+                        await send_reply(
+                            {"type": "error", "code": "RATE_LIMITED", "message": "Terlalu banyak pesan per detik. Tunggu sebentar."}
+                        )
+                        continue
                     try:
                         target = normalize_username(str(frame.get("to", "")))
                         envelope = frame["envelope"]
@@ -995,19 +1278,17 @@ class RelayServer:
                             raise ProtocolError("Envelope must be an object.")
                         client_msg_id = str(frame.get("client_msg_id", ""))
                     except Exception as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
                         continue
 
                     if target == authed_user:
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "INVALID_TARGET", "message": "Tidak bisa kirim pesan ke diri sendiri."},
+                        await send_reply(
+                            {"type": "error", "code": "INVALID_TARGET", "message": "Tidak bisa kirim pesan ke diri sendiri."}
                         )
                         continue
                     if not self.storage.user_exists(target):
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"Penerima '{target}' tidak terdaftar."},
+                        await send_reply(
+                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"Penerima '{target}' tidak terdaftar."}
                         )
                         continue
 
@@ -1031,19 +1312,27 @@ class RelayServer:
                             delivered = False
 
                     if not delivered:
-                        self.storage.enqueue_offline(
+                        queued = self.storage.enqueue_offline(
                             recipient=target, sender=authed_user, envelope=envelope, kind="dm"
                         )
+                        if not queued:
+                            await send_reply(
+                                {
+                                    "type": "error",
+                                    "code": "OFFLINE_QUEUE_FULL",
+                                    "message": f"Antrean offline '@{target}' penuh (maks {self.max_offline_per_user} pesan).",
+                                }
+                            )
+                            continue
 
-                    await send_frame(
-                        writer,
+                    await send_reply(
                         {
                             "type": "send_ack",
                             "to": target,
                             "client_msg_id": client_msg_id,
                             "status": "delivered" if delivered else "queued_offline",
                             "ts": ts,
-                        },
+                        }
                     )
                     continue
 
@@ -1052,36 +1341,35 @@ class RelayServer:
                     try:
                         gid = normalize_group_id(str(frame.get("group_id", "")))
                     except ProtocolError as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_GROUP", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_GROUP", "message": str(exc)})
                         continue
-                    ok, res = self.storage.create_group(gid, authed_user)
+                    ok, err_code, res = self.storage.create_group(gid, authed_user)
                     if not ok:
-                        await send_frame(writer, {"type": "error", "code": "GROUP_EXISTS", "message": str(res)})
+                        await send_reply({"type": "error", "code": err_code, "message": str(res)})
                         continue
                     assert isinstance(res, dict)
                     self._log(f"Created E2EE group '#{gid}' by @{authed_user}")
-                    await send_frame(writer, {"type": "group_info", **res})
+                    await send_reply({"type": "group_info", **res})
                     continue
 
                 if ftype == "group_list":
                     groups = self.storage.list_user_groups(authed_user)
-                    await send_frame(writer, {"type": "groups_list", "groups": groups})
+                    await send_reply({"type": "groups_list", "groups": groups})
                     continue
 
                 if ftype == "group_info":
                     try:
                         gid = normalize_group_id(str(frame.get("group_id", "")))
                     except ProtocolError as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_GROUP", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_GROUP", "message": str(exc)})
                         continue
                     info = self.storage.get_group(gid)
                     if not info or authed_user not in info["members"]:
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "GROUP_NOT_FOUND", "message": f"Grup '#{gid}' tidak ditemukan atau kamu bukan anggota."},
+                        await send_reply(
+                            {"type": "error", "code": "GROUP_NOT_FOUND", "message": f"Grup '#{gid}' tidak ditemukan atau kamu bukan anggota."}
                         )
                         continue
-                    await send_frame(writer, {"type": "group_info", **info})
+                    await send_reply({"type": "group_info", **info})
                     continue
 
                 if ftype == "group_add_member":
@@ -1089,24 +1377,28 @@ class RelayServer:
                         gid = normalize_group_id(str(frame.get("group_id", "")))
                         target = normalize_username(str(frame.get("username", "")))
                     except ProtocolError as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
                         continue
                     info = self.storage.get_group(gid)
-                    if not info or authed_user != info["owner"]:
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "FORBIDDEN", "message": f"Hanya owner grup '#{gid}' yang boleh menambah anggota."},
+                    # Security Fix #1 (defense-in-depth): owner MUST also be an active group member!
+                    if not info or authed_user != info["owner"] or authed_user not in info["members"]:
+                        await send_reply(
+                            {"type": "error", "code": "FORBIDDEN", "message": f"Hanya owner grup '#{gid}' yang boleh menambah anggota."}
                         )
                         continue
                     if not self.storage.user_exists(target):
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"User '@{target}' belum terdaftar."},
+                        await send_reply(
+                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"User '@{target}' belum terdaftar."}
+                        )
+                        continue
+                    if target not in info["members"] and len(info["members"]) >= self.storage.max_group_members:
+                        await send_reply(
+                            {"type": "error", "code": "GROUP_FULL", "message": f"Grup '#{gid}' sudah penuh (maks {self.storage.max_group_members} anggota)."}
                         )
                         continue
                     updated = self.storage.add_group_member(gid, target)
                     assert updated is not None
-                    await send_frame(writer, {"type": "group_info", **updated})
+                    await send_reply({"type": "group_info", **updated})
                     event_frame = {
                         "type": "group_event",
                         "event": "member_added",
@@ -1132,39 +1424,35 @@ class RelayServer:
                         gid = normalize_group_id(str(frame.get("group_id", "")))
                         target = normalize_username(str(frame.get("username", "")))
                     except ProtocolError as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
                         continue
                     info = self.storage.get_group(gid)
                     if not info or authed_user not in info["members"]:
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "FORBIDDEN", "message": f"Kamu bukan anggota grup '#{gid}'."},
+                        await send_reply(
+                            {"type": "error", "code": "FORBIDDEN", "message": f"Kamu bukan anggota grup '#{gid}'."}
                         )
                         continue
                     if target != authed_user and authed_user != info["owner"]:
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "FORBIDDEN", "message": "Hanya owner grup yang bisa kick anggota lain."},
+                        await send_reply(
+                            {"type": "error", "code": "FORBIDDEN", "message": "Hanya owner grup yang bisa kick anggota lain."}
                         )
                         continue
                     if target not in info["members"]:
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"@{target} bukan anggota grup '#{gid}'."},
+                        await send_reply(
+                            {"type": "error", "code": "USER_NOT_FOUND", "message": f"@{target} bukan anggota grup '#{gid}'."}
                         )
                         continue
 
                     updated = self.storage.remove_group_member(gid, target)
                     assert updated is not None
-                    await send_frame(
-                        writer,
+                    await send_reply(
                         {
                             "type": "group_removed_ok",
                             "group_id": gid,
                             "target": target,
                             "owner": updated["owner"],
                             "members": updated["members"],
-                        },
+                        }
                     )
                     event_frame = {
                         "type": "group_event",
@@ -1188,6 +1476,11 @@ class RelayServer:
                     continue
 
                 if ftype == "send_group_msg":
+                    if not self._check_and_record_user_msg_rate(authed_user):
+                        await send_reply(
+                            {"type": "error", "code": "RATE_LIMITED", "message": "Terlalu banyak pesan per detik. Tunggu sebentar."}
+                        )
+                        continue
                     try:
                         gid = normalize_group_id(str(frame.get("group_id", "")))
                         envelope = frame["envelope"]
@@ -1195,14 +1488,13 @@ class RelayServer:
                             raise ProtocolError("Envelope must be an object.")
                         client_msg_id = str(frame.get("client_msg_id", ""))
                     except Exception as exc:
-                        await send_frame(writer, {"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
+                        await send_reply({"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
                         continue
 
                     info = self.storage.get_group(gid)
                     if not info or authed_user not in info["members"]:
-                        await send_frame(
-                            writer,
-                            {"type": "error", "code": "FORBIDDEN", "message": f"Kamu bukan anggota aktif grup '#{gid}'."},
+                        await send_reply(
+                            {"type": "error", "code": "FORBIDDEN", "message": f"Kamu bukan anggota aktif grup '#{gid}'."}
                         )
                         continue
 
@@ -1217,6 +1509,7 @@ class RelayServer:
                     }
                     delivered_cnt = 0
                     queued_cnt = 0
+                    dropped_cnt = 0
                     for member in info["members"]:
                         if member == authed_user:
                             continue
@@ -1230,41 +1523,47 @@ class RelayServer:
                             except Exception:
                                 self.online.pop(member, None)
                         if not sent:
-                            self.storage.enqueue_offline(
+                            ok_q = self.storage.enqueue_offline(
                                 recipient=member,
                                 sender=authed_user,
                                 envelope=envelope,
                                 kind="group",
                                 group_id=gid,
                             )
-                            queued_cnt += 1
+                            if ok_q:
+                                queued_cnt += 1
+                            else:
+                                dropped_cnt += 1
 
-                    await send_frame(
-                        writer,
+                    await send_reply(
                         {
                             "type": "send_ack",
                             "group_id": gid,
                             "client_msg_id": client_msg_id,
-                            "status": "delivered" if queued_cnt == 0 else "partial_offline",
+                            "status": "delivered" if (queued_cnt == 0 and dropped_cnt == 0) else "partial_offline",
                             "delivered_count": delivered_cnt,
                             "queued_count": queued_cnt,
+                            "dropped_count": dropped_cnt,
                             "ts": ts,
-                        },
+                        }
                     )
                     continue
 
                 if ftype == "ping":
-                    await send_frame(writer, {"type": "pong", "ts": time.time()})
+                    await send_reply({"type": "pong", "ts": time.time()})
                     continue
 
-                await send_frame(
-                    writer,
-                    {"type": "error", "code": "UNKNOWN_TYPE", "message": f"Unknown frame type: {ftype}"},
+                await send_reply(
+                    {"type": "error", "code": "UNKNOWN_TYPE", "message": f"Unknown frame type: {ftype}"}
                 )
 
         except (ProtocolError, ConnectionResetError, BrokenPipeError, ssl.SSLError):
             pass
         finally:
+            if not self._is_ip_exempt(peer_ip) and self._ip_conns[peer_ip] > 0:
+                self._ip_conns[peer_ip] -= 1
+                if self._ip_conns[peer_ip] == 0:
+                    self._ip_conns.pop(peer_ip, None)
             if authed_user and self.online.get(authed_user) is writer:
                 self.online.pop(authed_user, None)
                 self._log(f"Disconnected '{authed_user}'")

@@ -22,9 +22,49 @@ from pathlib import Path
 from . import REPO_BRANCH, REPO_SLUG, __version__
 
 VERSION_RE = re.compile(r'__version__\s*=\s*["\']([0-9]+\.[0-9]+\.[0-9]+)["\']')
+SAFE_REQ_LINE_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*"
+    r"(?:\[[A-Za-z0-9._,-]+\])?"
+    r"(?:\s*(?:==|>=|<=|~=|!=|>|<)\s*[A-Za-z0-9.*+_!-]+"
+    r"(?:\s*,\s*(?:==|>=|<=|~=|!=|>|<)\s*[A-Za-z0-9.*+_!-]+)*)?$"
+)
 RAW_INIT_URL = (
     f"https://raw.githubusercontent.com/{REPO_SLUG}/{REPO_BRANCH}/cipherchat/__init__.py"
 )
+
+
+def is_trusted_origin_url(remote_url: str, repo_slug: str = REPO_SLUG) -> bool:
+    """Verify git origin URL points strictly to the official GitHub repository."""
+    clean = remote_url.strip().rstrip("/")
+    if clean.endswith(".git"):
+        clean = clean[:-4]
+    low = clean.lower()
+    slug_low = repo_slug.lower()
+    allowed = {
+        f"https://github.com/{slug_low}",
+        f"git@github.com:{slug_low}",
+        f"ssh://git@github.com/{slug_low}",
+    }
+    return low in allowed
+
+
+def validate_requirements_text(content: str) -> tuple[bool, str]:
+    """Ensure requirements.txt contains only safe PyPI package specs (no flags/URLs/paths)."""
+    for lineno, raw in enumerate(content.splitlines(), start=1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if (
+            line.startswith("-")
+            or "://" in line
+            or "@" in line
+            or "/" in line
+            or "\\" in line
+            or ".." in line
+            or not SAFE_REQ_LINE_RE.match(line)
+        ):
+            return False, f"Baris requirements.txt #{lineno} tidak lolos validasi keamanan: {line!r}"
+    return True, "OK"
 
 
 @dataclass
@@ -57,6 +97,18 @@ def check_for_updates_sync(
 ) -> UpdateCheckResult:
     """Fetch remote `__version__` from GitHub without blocking long or throwing."""
     try:
+        low_url = url.strip().lower()
+        if not (
+            low_url.startswith("https://")
+            or low_url.startswith("http://127.0.0.1")
+            or low_url.startswith("http://localhost")
+        ):
+            return UpdateCheckResult(
+                local_version=local_version,
+                remote_version=None,
+                update_available=False,
+                error="URL update wajib menggunakan HTTPS.",
+            )
         req = urllib.request.Request(
             url,
             headers={
@@ -110,8 +162,12 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run_self_update_sync(repo_dir: Path | None = None) -> tuple[bool, str]:
-    """Pull latest changes safely via `git pull --ff-only` and sync pip requirements if changed."""
+def run_self_update_sync(
+    repo_dir: Path | None = None,
+    *,
+    allow_untrusted_origin: bool = False,
+) -> tuple[bool, str]:
+    """Pull latest changes safely via `git pull --ff-only` and sync validated pip requirements."""
     root = (repo_dir or Path(__file__).resolve().parents[1]).resolve()
     if not (root / ".git").exists():
         return (
@@ -125,6 +181,25 @@ def run_self_update_sync(repo_dir: Path | None = None) -> tuple[bool, str]:
     old_ver = __version__
 
     try:
+        # Security Fix #7: Verify git remote `origin` points strictly to official repository
+        if not allow_untrusted_origin:
+            remote_res = subprocess.run(
+                ["git", "remote", "get-url", "origin"],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if remote_res.returncode != 0:
+                return False, f"Gagal membaca git remote origin: {remote_res.stderr.strip()}"
+            origin_url = remote_res.stdout.strip()
+            if not is_trusted_origin_url(origin_url):
+                return (
+                    False,
+                    f"[SECURITY BLOCK] Remote origin tidak terpercaya ({origin_url}). "
+                    f"Auto-update hanya diizinkan dari github.com/{REPO_SLUG}.",
+                )
+
         # Ensure working tree tracked files are not dirty (untracked vaults/configs are ignored)
         status = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],
@@ -163,9 +238,15 @@ def run_self_update_sync(repo_dir: Path | None = None) -> tuple[bool, str]:
             else old_ver
         ) or old_ver
 
-        # Sync dependencies only if requirements.txt actually changed
+        # Sync dependencies only if requirements.txt actually changed AND passes strict validation
         deps_updated = False
         if _sha256_file(req_file) != req_hash_before and req_file.exists():
+            req_ok, req_err = validate_requirements_text(req_file.read_text(encoding="utf-8"))
+            if not req_ok:
+                return (
+                    False,
+                    f"[SECURITY BLOCK] Kode ditarik ke v{new_ver}, tapi pip install dibatalkan: {req_err}",
+                )
             pip_res = subprocess.run(
                 [sys.executable, "-m", "pip", "install", "--quiet", "-r", str(req_file)],
                 cwd=str(root),

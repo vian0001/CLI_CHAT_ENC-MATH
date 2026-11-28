@@ -85,14 +85,13 @@ class CipherChatClient:
         self.online_users: set[str] = set()
         self._synced_groups: set[str] = set()
         self._closing: bool = False
+        self._server_supports_req_id: bool = False
         self._recv_task: asyncio.Task[None] | None = None
         self._inbound_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._inbound_task: asyncio.Task[None] | None = None
 
-        self._pending_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._bundle_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._group_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._ack_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._rpc_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._legacy_waiters: dict[tuple[str, str], str] = {}
 
         # Optional UI callbacks
         self.on_message: Callable[[str, dict[str, Any]], None] | None = None
@@ -205,6 +204,7 @@ class CipherChatClient:
             raise ClientError(f"Registration failed: {done}")
 
         self.online_users = set(done.get("online_users", []))
+        self._server_supports_req_id = bool(done.get("req_id_supported", False))
         self._start_loops()
 
     async def login(self) -> None:
@@ -237,6 +237,7 @@ class CipherChatClient:
             raise ClientError(f"Login failed: {done}")
 
         self.online_users = set(done.get("online_users", []))
+        self._server_supports_req_id = bool(done.get("req_id_supported", False))
         self._start_loops()
 
     def _start_loops(self) -> None:
@@ -263,6 +264,41 @@ class CipherChatClient:
         except asyncio.CancelledError:
             return
 
+    async def _rpc(
+        self,
+        payload: dict[str, Any],
+        *,
+        legacy_key: tuple[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Send an authenticated RPC frame correlated strictly by unique `req_id`."""
+        assert self.writer is not None
+        req_id = secrets.token_hex(8)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._rpc_futures[req_id] = fut
+        if legacy_key is not None:
+            self._legacy_waiters[legacy_key] = req_id
+        try:
+            wire = dict(payload)
+            wire["req_id"] = req_id
+            await send_frame(self.writer, wire)
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._rpc_futures.pop(req_id, None)
+            if legacy_key is not None and self._legacy_waiters.get(legacy_key) == req_id:
+                self._legacy_waiters.pop(legacy_key, None)
+
+    def _resolve_legacy(self, legacy_key: tuple[str, str], frame: dict[str, Any]) -> bool:
+        req_id = self._legacy_waiters.pop(legacy_key, None)
+        if not req_id:
+            return False
+        fut = self._rpc_futures.pop(req_id, None)
+        if fut and not fut.done():
+            fut.set_result(frame)
+            return True
+        return False
+
     async def _recv_loop(self) -> None:
         assert self.reader is not None
         try:
@@ -271,38 +307,19 @@ class CipherChatClient:
                 if frame is None:
                     break
                 ftype = str(frame.get("type", ""))
+                req_id = frame.get("req_id")
 
-                if ftype == "users_list":
-                    fut = self._pending_waiters.pop("users_list", None)
+                # Security Fix #5: Strict req_id correlation prevents cross-RPC error hijacking!
+                if isinstance(req_id, str) and req_id:
+                    self._server_supports_req_id = True
+                    fut = self._rpc_futures.pop(req_id, None)
                     if fut and not fut.done():
-                        fut.set_result(frame)
-                    continue
-
-                if ftype == "groups_list":
-                    fut = self._pending_waiters.pop("groups_list", None)
-                    if fut and not fut.done():
-                        fut.set_result(frame)
-                    continue
-
-                if ftype == "bundle":
-                    uname = str(frame.get("username", ""))
-                    fut = self._bundle_futures.pop(uname, None)
-                    if fut and not fut.done():
-                        fut.set_result(frame)
-                    continue
-
-                if ftype in ("group_info", "group_removed_ok"):
-                    gid = str(frame.get("group_id", ""))
-                    fut = self._group_futures.pop(gid, None)
-                    if fut and not fut.done():
-                        fut.set_result(frame)
-                    continue
-
-                if ftype == "send_ack":
-                    mid = str(frame.get("client_msg_id", ""))
-                    fut = self._ack_futures.pop(mid, None)
-                    if fut and not fut.done():
-                        fut.set_result(frame)
+                        if ftype == "error":
+                            fut.set_exception(
+                                ClientError(f"[{frame.get('code')}] {frame.get('message')}")
+                            )
+                        else:
+                            fut.set_result(frame)
                     continue
 
                 if ftype == "presence":
@@ -320,56 +337,61 @@ class CipherChatClient:
                     await self._inbound_queue.put(frame)
                     continue
 
+                # Backwards-compatible legacy response routing (only for older servers without req_id)
+                if ftype == "users_list":
+                    self._resolve_legacy(("waiter", "users_list"), frame)
+                    continue
+
+                if ftype == "groups_list":
+                    self._resolve_legacy(("waiter", "groups_list"), frame)
+                    continue
+
+                if ftype == "bundle":
+                    self._resolve_legacy(("bundle", str(frame.get("username", ""))), frame)
+                    continue
+
+                if ftype in ("group_info", "group_removed_ok"):
+                    self._resolve_legacy(("group", str(frame.get("group_id", ""))), frame)
+                    continue
+
+                if ftype == "send_ack":
+                    self._resolve_legacy(("ack", str(frame.get("client_msg_id", ""))), frame)
+                    continue
+
                 if ftype == "error":
-                    resolved = False
-                    for d in (
-                        self._pending_waiters,
-                        self._bundle_futures,
-                        self._group_futures,
-                        self._ack_futures,
-                    ):
-                        for k, fut in list(d.items()):
-                            if not fut.done():
-                                fut.set_exception(
-                                    ClientError(f"[{frame.get('code')}] {frame.get('message')}")
-                                )
-                                d.pop(k, None)
-                                resolved = True
-                                break
-                        if resolved:
-                            break
-                    if frame.get("code") == "SESSION_REPLACED":
+                    code = str(frame.get("code", ""))
+                    if code in ("SESSION_REPLACED", "ACCOUNT_REMOVED"):
                         if self.on_security_alert:
                             self.on_security_alert(str(frame.get("message")))
                         break
+                    if not self._server_supports_req_id:
+                        for rid, fut in list(self._rpc_futures.items()):
+                            if not fut.done():
+                                fut.set_exception(
+                                    ClientError(f"[{code}] {frame.get('message')}")
+                                )
+                                self._rpc_futures.pop(rid, None)
+                                break
+                    elif self.on_security_alert:
+                        self.on_security_alert(f"[SERVER ERROR {code}] {frame.get('message')}")
         except asyncio.CancelledError:
             return
         except Exception as exc:
             if not self._closing and self.on_disconnect:
                 self.on_disconnect(str(exc))
         finally:
-            for d in (
-                self._pending_waiters,
-                self._bundle_futures,
-                self._group_futures,
-                self._ack_futures,
-            ):
-                for fut in d.values():
-                    if not fut.done():
-                        fut.set_exception(ClientError("Koneksi ke server terputus."))
-                d.clear()
+            for fut in self._rpc_futures.values():
+                if not fut.done():
+                    fut.set_exception(ClientError("Koneksi ke server terputus."))
+            self._rpc_futures.clear()
+            self._legacy_waiters.clear()
             if not self._closing and self.on_disconnect:
                 self.on_disconnect("Disconnected from relay")
 
     # ---- Directory & Pairwise DM E2EE ----
 
     async def list_users(self) -> list[dict[str, Any]]:
-        assert self.writer is not None
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending_waiters["users_list"] = fut
-        await send_frame(self.writer, {"type": "list_users"})
-        resp = await asyncio.wait_for(fut, timeout=10.0)
+        resp = await self._rpc({"type": "list_users"}, legacy_key=("waiter", "users_list"))
         users = list(resp.get("users", []))
         for u in users:
             if u.get("online"):
@@ -379,16 +401,14 @@ class CipherChatClient:
         return users
 
     async def fetch_and_verify_peer(self, peer_raw: str) -> dict[str, Any]:
-        assert self.writer is not None
         peer = normalize_username(peer_raw)
         if peer == self.vault.username:
             raise ClientError("Tidak bisa menambahkan diri sendiri sebagai kontak.")
 
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._bundle_futures[peer] = fut
-        await send_frame(self.writer, {"type": "get_bundle", "username": peer})
-        bundle = await asyncio.wait_for(fut, timeout=10.0)
+        bundle = await self._rpc(
+            {"type": "get_bundle", "username": peer},
+            legacy_key=("bundle", peer),
+        )
 
         ik_pub_b64 = str(bundle["identity_pub"])
         spk_pub_b64 = str(bundle["signed_prekey_pub"])
@@ -453,26 +473,20 @@ class CipherChatClient:
         return session, peer_info
 
     async def _send_raw_dm(self, peer: str, payload_text: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        assert self.writer is not None
         session, peer_info = await self.ensure_outbound_session(peer)
         envelope = session.encrypt(payload_text.encode("utf-8"))
         self.vault.save_session(peer, session, make_active=True)
 
         msg_id = secrets.token_hex(8)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._ack_futures[msg_id] = fut
-
-        await send_frame(
-            self.writer,
+        ack = await self._rpc(
             {
                 "type": "send_msg",
                 "to": peer,
                 "envelope": envelope,
                 "client_msg_id": msg_id,
             },
+            legacy_key=("ack", msg_id),
         )
-        ack = await asyncio.wait_for(fut, timeout=10.0)
         return ack, peer_info
 
     async def send_message(self, peer_raw: str, text: str) -> dict[str, Any]:
@@ -578,13 +592,11 @@ class CipherChatClient:
 
     async def fetch_group_info(self, group_raw: str) -> dict[str, Any]:
         """Fetch authoritative group membership from Relay Server (never trust peer SKD claims)."""
-        assert self.writer is not None
         gid = normalize_group_id(group_raw)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._group_futures[gid] = fut
-        await send_frame(self.writer, {"type": "group_info", "group_id": gid})
-        info = await asyncio.wait_for(fut, timeout=10.0)
+        info = await self._rpc(
+            {"type": "group_info", "group_id": gid},
+            legacy_key=("group", gid),
+        )
         self.vault.upsert_group_meta(
             gid, owner=str(info["owner"]), members=list(info["members"])
         )
@@ -679,7 +691,14 @@ class CipherChatClient:
             sender_ik_pub=b64d(peer_info["ik_pub"]),
             payload=payload,
         )
-        self.vault.save_peer_group_key(gid, sender, sk)
+        # Security Fix #3: Reject replayed/overwritten key_id (prevents resetting seen_iters/iteration!)
+        if not self.vault.register_peer_group_key(gid, sender, sk):
+            if self.on_security_alert:
+                self.on_security_alert(
+                    f"[BLOCKED SKD REPLAY] @{sender} mencoba menimpa key_id lama "
+                    f"({sk.key_id[:8]}) untuk grup #{gid}!"
+                )
+            return
 
         if not existed_before and self.on_group_event:
             self.on_group_event(
@@ -692,12 +711,7 @@ class CipherChatClient:
             )
 
     async def list_groups(self) -> list[dict[str, Any]]:
-        assert self.writer is not None
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending_waiters["groups_list"] = fut
-        await send_frame(self.writer, {"type": "group_list"})
-        resp = await asyncio.wait_for(fut, timeout=10.0)
+        resp = await self._rpc({"type": "group_list"}, legacy_key=("waiter", "groups_list"))
         groups = list(resp.get("groups", []))
         server_ids = set()
         for g in groups:
@@ -712,13 +726,11 @@ class CipherChatClient:
         return groups
 
     async def create_group(self, group_raw: str) -> dict[str, Any]:
-        assert self.writer is not None
         gid = normalize_group_id(group_raw)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._group_futures[gid] = fut
-        await send_frame(self.writer, {"type": "group_create", "group_id": gid})
-        info = await asyncio.wait_for(fut, timeout=10.0)
+        info = await self._rpc(
+            {"type": "group_create", "group_id": gid},
+            legacy_key=("group", gid),
+        )
         self.vault.upsert_group_meta(gid, owner=str(info["owner"]), members=list(info["members"]))
         self._synced_groups.add(gid)
         fresh = SenderKeyState.create_fresh(
@@ -728,16 +740,12 @@ class CipherChatClient:
         return info
 
     async def add_group_member(self, group_raw: str, peer_raw: str) -> dict[str, Any]:
-        assert self.writer is not None
         gid = normalize_group_id(group_raw)
         target = normalize_username(peer_raw)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._group_futures[gid] = fut
-        await send_frame(
-            self.writer, {"type": "group_add_member", "group_id": gid, "username": target}
+        info = await self._rpc(
+            {"type": "group_add_member", "group_id": gid, "username": target},
+            legacy_key=("group", gid),
         )
-        info = await asyncio.wait_for(fut, timeout=10.0)
         members = list(info["members"])
         self.vault.upsert_group_meta(gid, owner=str(info["owner"]), members=members)
         self._synced_groups.add(gid)
@@ -746,28 +754,24 @@ class CipherChatClient:
 
     async def remove_group_member(self, group_raw: str, target_raw: str) -> dict[str, Any]:
         """Kick a member (owner only) or leave group (target == self). Auto-rotates remaining Sender Key."""
-        assert self.writer is not None
         gid = normalize_group_id(group_raw)
         target = normalize_username(target_raw)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._group_futures[gid] = fut
-        await send_frame(
-            self.writer, {"type": "group_remove_member", "group_id": gid, "username": target}
+        info = await self._rpc(
+            {"type": "group_remove_member", "group_id": gid, "username": target},
+            legacy_key=("group", gid),
         )
-        info = await asyncio.wait_for(fut, timeout=10.0)
         if target == self.vault.username:
             self.vault.delete_group(gid)
             self._synced_groups.discard(gid)
         else:
             members = list(info.get("members", []))
             self.vault.upsert_group_meta(gid, owner=str(info.get("owner", "")), members=members)
+            self.vault.purge_peer_group_keys(gid, target)
             await self._distribute_own_sender_key(gid, members, rotate=True)
         return info
 
     async def send_group_message(self, group_raw: str, text: str) -> dict[str, Any]:
         """Encrypt & Ed25519-sign group message after syncing fresh membership (handles offline kicks)."""
-        assert self.writer is not None
         gid = normalize_group_id(group_raw)
 
         # Ensure membership was synced on this connection so offline kicks trigger key rotation!
@@ -784,20 +788,15 @@ class CipherChatClient:
         self.vault.save_own_group_key(gid, state)
 
         msg_id = secrets.token_hex(8)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._ack_futures[msg_id] = fut
-
-        await send_frame(
-            self.writer,
+        ack = await self._rpc(
             {
                 "type": "send_group_msg",
                 "group_id": gid,
                 "envelope": envelope,
                 "client_msg_id": msg_id,
             },
+            legacy_key=("ack", msg_id),
         )
-        ack = await asyncio.wait_for(fut, timeout=10.0)
         ts = float(ack.get("ts", time.time()))
         self.vault.append_history(
             f"#{gid}",
@@ -818,6 +817,7 @@ class CipherChatClient:
 
         if ev == "member_added":
             self.vault.upsert_group_meta(gid, owner=owner, members=members)
+            self._synced_groups.add(gid)
             # If we already have a Sender Key in this group, share it with the new member!
             if self.vault.get_own_group_key(gid) is not None and target != self.vault.username:
                 try:
@@ -827,8 +827,11 @@ class CipherChatClient:
         elif ev == "member_removed":
             if target == self.vault.username:
                 self.vault.delete_group(gid)
+                self._synced_groups.discard(gid)
             else:
                 self.vault.upsert_group_meta(gid, owner=owner, members=members)
+                self.vault.purge_peer_group_keys(gid, target)
+                self._synced_groups.add(gid)
                 # Rotate our Sender Key immediately so removed member loses access to future messages!
                 if self.vault.get_own_group_key(gid) is not None:
                     try:
@@ -850,6 +853,23 @@ class CipherChatClient:
             return
 
         try:
+            # Security Fix #2: Enforce active group membership BEFORE decrypting any group frame!
+            g = self.vault.get_group(gid)
+            if g is None or gid not in self._synced_groups:
+                try:
+                    await self.fetch_group_info(gid)
+                    g = self.vault.get_group(gid)
+                except ClientError:
+                    g = self.vault.get_group(gid)
+            if (
+                g is None
+                or self.vault.username not in g.get("members", [])
+                or sender not in g.get("members", [])
+            ):
+                raise CryptoError(
+                    f"Pesan grup ditolak: @{sender} bukan anggota aktif grup #{gid}!"
+                )
+
             peer_info = self.vault.get_peer(sender)
             if peer_info is None:
                 peer_info = await self.fetch_and_verify_peer(sender)
@@ -859,6 +879,10 @@ class CipherChatClient:
             if sk is None:
                 raise CryptoError(
                     f"Sender Key dari @{sender} (kid={kid[:8]}) untuk grup #{gid} tidak ditemukan!"
+                )
+            if sk.sender_ik_pub != b64d(peer_info["ik_pub"]):
+                raise SecurityAlertError(
+                    f"Identity Key mismatch pada Sender Key @{sender} di grup #{gid}!"
                 )
             pt = sk.decrypt(envelope, sender=sender, group_id=gid)
             text = pt.decode("utf-8")

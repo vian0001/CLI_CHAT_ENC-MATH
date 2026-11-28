@@ -1,4 +1,4 @@
-# CipherChat `v1.3.0` — End-to-End Encrypted CLI Messenger
+# CipherChat `v1.4.0` — End-to-End Encrypted CLI Messenger
 
 Aplikasi chat terminal bergaya **WhatsApp versi CLI** berbasis Python dengan enkripsi **Signal-style Double Ratchet (DM)** & **Sender Keys (Grup E2EE)**, **Zero-Knowledge TLS 1.3 Relay**, **Argon2id Encrypted Local Vault**, **1 Device = 1 Akun**, serta **notifikasi & auto-update 1 perintah**.
 
@@ -133,8 +133,10 @@ cd CLI_CHAT_ENC-MATH
 | Command | Fungsi |
 | :--- | :--- |
 | `users` | Lihat daftar akun terdaftar, status online, dan prefix `device_hash` |
+| `deluser <user>` | Hapus akun & buka kunci device (otomatis transfer owner grup / hapus grup kosong) |
 | `groups` | Lihat daftar grup E2EE aktif & jumlah anggota (tanpa isi chat/kunci) |
 | `invite_mode on` / `off` | Nyalakan/matikan mode wajib Kode Invite kapan saja (anti-spam darurat) |
+| `private_mode on` / `off` | Batasi direktori `/users` & broadcast presence hanya ke sesama anggota grup |
 | `invite` / `invite 5` | Cetak 1 (atau 5) kode invite sekali pakai saat mode Invite-Only aktif |
 | `invites` / `revoke <CODE>` | Cek status atau cabut kode invite yang belum dipakai |
 
@@ -143,11 +145,11 @@ cd CLI_CHAT_ENC-MATH
 ## Menjalankan Security & Integration Tests
 
 ```bash
-# 11 Suite verifikasi kriptografi, Double Ratchet, E2EE Group Sender Keys, 1-device lock & anti-MITM
+# 26 Suite verifikasi kriptografi, Double Ratchet, E2EE Group Sender Keys, Round-1 & Round-2 Audit PoCs
 ./.venv/bin/python -m tests.test_e2ee_security          # Linux / WSL
 .\.venv\Scripts\python.exe -m tests.test_e2ee_security # Windows
 
-# Uji integrasi lintas runtime: Node.js Relay <-> Python E2EE Client (DM + Group + Console toggle)
+# 6 Suite uji integrasi lintas runtime: Node.js Relay <-> Python E2EE Client (DM + Group + Hardening)
 ./.venv/bin/python -m tests.test_node_relay            # Linux / WSL
 .\.venv\Scripts\python.exe -m tests.test_node_relay    # Windows
 ```
