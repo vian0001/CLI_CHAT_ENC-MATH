@@ -10,10 +10,37 @@ from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.message import Message
 from textual.widgets import Footer, Input, Label, ListItem, ListView, RichLog, Static
 
 from .client_core import CipherChatClient, ClientError, SecurityAlertError
 from .crypto import format_fingerprint, short_safety_number
+
+
+class IncomingChatEvent(Message):
+    def __init__(self, sender: str, msg: dict[str, Any]) -> None:
+        super().__init__()
+        self.sender = sender
+        self.msg = msg
+
+
+class PresenceEvent(Message):
+    def __init__(self, username: str, online: bool) -> None:
+        super().__init__()
+        self.username = username
+        self.online = online
+
+
+class SecurityAlertEvent(Message):
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text = text
+
+
+class DisconnectEvent(Message):
+    def __init__(self, reason: str) -> None:
+        super().__init__()
+        self.reason = reason
 
 
 class ContactItem(ListItem):
@@ -264,9 +291,27 @@ class CipherChatTUI(App[None]):
                 f"[dim]{ts}[/] [bold #00a884]@{escape(sender)}[/] {vmark}: {safe_text}{offline_tag}"
             )
 
-    # ---- Client Callbacks (running on same asyncio loop) ----
+    # ---- Client Callbacks (bridge external asyncio task safely into Textual app context) ----
 
     def _on_incoming_message(self, sender: str, msg: dict[str, Any]) -> None:
+        if self.is_running:
+            self.post_message(IncomingChatEvent(sender, msg))
+
+    def _on_presence_change(self, username: str, online: bool) -> None:
+        if self.is_running:
+            self.post_message(PresenceEvent(username, online))
+
+    def _on_security_alert(self, message: str) -> None:
+        if self.is_running:
+            self.post_message(SecurityAlertEvent(message))
+
+    def _on_disconnect(self, reason: str) -> None:
+        if self.is_running:
+            self.post_message(DisconnectEvent(reason))
+
+    def on_incoming_chat_event(self, event: IncomingChatEvent) -> None:
+        sender = event.sender
+        msg = event.msg
         self._ensure_contact_listed(sender)
         if self.active_peer == sender:
             self._render_msg_line(msg)
@@ -280,22 +325,20 @@ class CipherChatTUI(App[None]):
         self._refresh_contacts()
         self._refresh_header()
 
-    def _on_presence_change(self, username: str, online: bool) -> None:
-        if username in self._peer_order:
+    def on_presence_event(self, event: PresenceEvent) -> None:
+        if event.username in self._peer_order:
             self._refresh_contacts()
-        if self.active_peer == username:
+        if self.active_peer == event.username:
             self._refresh_header()
 
-    def _on_security_alert(self, message: str) -> None:
+    def on_security_alert_event(self, event: SecurityAlertEvent) -> None:
         log = self.query_one("#chat-log", RichLog)
-        log.write(f"[bold white on #be123c] SECURITY ALERT [/] [bold #fb7185]{escape(message)}[/]")
+        log.write(f"[bold white on #be123c] SECURITY ALERT [/] [bold #fb7185]{escape(event.text)}[/]")
 
-    def _on_disconnect(self, reason: str) -> None:
-        if not self.is_running:
-            return
+    def on_disconnect_event(self, event: DisconnectEvent) -> None:
         try:
             log = self.query_one("#chat-log", RichLog)
-            log.write(f"[bold #f59e0b]⚠ Terputus dari relay: {escape(reason)}[/]")
+            log.write(f"[bold #f59e0b]⚠ Terputus dari relay: {escape(event.reason)}[/]")
         except Exception:
             pass
 
