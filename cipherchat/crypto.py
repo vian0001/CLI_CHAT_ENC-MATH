@@ -18,8 +18,10 @@ import hmac
 import ipaddress
 import os
 import platform
+import re
 import secrets
 import struct
+import subprocess
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -149,14 +151,67 @@ def generate_invite_code() -> str:
     return f"INV-{raw[0:4]}-{raw[4:8]}-{raw[8:12]}"
 
 
-def get_device_hash() -> str:
-    """Derive a privacy-preserving SHA-256 fingerprint for the current OS/device.
+def _is_wsl() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+    except Exception:
+        return False
 
-    Raw hardware/OS identifiers never leave the device; only the domain-separated
-    SHA-256 digest is transmitted during 1-time registration.
+
+def _read_wsl_windows_machine_guid() -> str | None:
+    """Read the host Windows MachineGuid from inside WSL (avoids identical Store Kali /etc/machine-id)."""
+    for reg_exe in ("/mnt/c/Windows/System32/reg.exe", "reg.exe"):
+        try:
+            proc = subprocess.run(
+                [reg_exe, "query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                m = re.search(r"MachineGuid\s+REG_SZ\s+([0-9a-fA-F-]{16,64})", proc.stdout)
+                if m:
+                    return m.group(1).strip().lower()
+        except Exception:
+            continue
+    return None
+
+
+def _get_or_create_persistent_device_id() -> str:
+    """Per-user persistent random device UUID (used on Termux or when OS hardware ID is unavailable)."""
+    cfg_dir = Path.home() / ".config" / "cipherchat"
+    id_file = cfg_dir / "device.id"
+    try:
+        if id_file.exists():
+            existing = id_file.read_text(encoding="utf-8").strip()
+            if len(existing) >= 16:
+                return existing
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        new_id = secrets.token_hex(16)
+        id_file.write_text(new_id + "\n", encoding="utf-8")
+        try:
+            os.chmod(id_file, 0o600)
+        except OSError:
+            pass
+        return new_id
+    except Exception:
+        return f"{platform.node()}:{uuid.getnode()}"
+
+
+def get_device_hash() -> str:
+    """Derive a collision-free, privacy-preserving SHA-256 fingerprint for this physical device.
+
+    - Windows & WSL: reads host Windows `MachineGuid` (unique per Windows install, avoiding the
+      Microsoft Store Kali/Ubuntu WSL bug where all installs share the same static `/etc/machine-id`).
+    - Native Linux: combines `/etc/machine-id` + hostname.
+    - macOS: reads `IOPlatformUUID`.
+    - Android Termux / fallback: persistent per-device UUID in `~/.config/cipherchat/device.id`.
     """
     raw_id = ""
     sys_name = platform.system().lower()
+
     if sys_name == "windows":
         try:
             import winreg
@@ -166,20 +221,40 @@ def get_device_hash() -> str:
             ) as key:
                 val, _ = winreg.QueryValueEx(key, "MachineGuid")
                 if val:
-                    raw_id = f"win:{val}"
+                    raw_id = f"win:{str(val).strip().lower()}"
         except Exception:
             pass
-    if not raw_id:
+    elif sys_name == "linux" and _is_wsl():
+        guid = _read_wsl_windows_machine_guid()
+        if guid:
+            raw_id = f"win:{guid}"
+        else:
+            raw_id = f"wsl:{platform.node().lower()}:{_get_or_create_persistent_device_id()}"
+    elif sys_name == "darwin":
+        try:
+            proc = subprocess.run(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', proc.stdout)
+            if m:
+                raw_id = f"mac:{m.group(1).strip().lower()}"
+        except Exception:
+            pass
+    elif sys_name == "linux":
         for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
             try:
-                content = Path(p).read_text(encoding="utf-8").strip()
+                content = Path(p).read_text(encoding="utf-8").strip().lower()
                 if content:
-                    raw_id = f"linux:{content}"
+                    raw_id = f"linux:{content}:{platform.node().lower()}"
                     break
             except Exception:
                 pass
+
     if not raw_id:
-        raw_id = f"fallback:{platform.node()}:{uuid.getnode()}"
+        raw_id = f"dev:{_get_or_create_persistent_device_id()}"
 
     return hashlib.sha256(b"cipherchat-device-v1:" + raw_id.encode("utf-8")).hexdigest()
 

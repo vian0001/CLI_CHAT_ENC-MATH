@@ -1,4 +1,4 @@
-# CipherChat `v1.2.0` — End-to-End Encrypted CLI Messenger
+# CipherChat `v1.2.1` — End-to-End Encrypted CLI Messenger
 
 Aplikasi chat terminal bergaya **WhatsApp versi CLI** berbasis Python dengan enkripsi **Signal-style Double Ratchet (DM)** & **Sender Keys (Grup E2EE)**, **Zero-Knowledge TLS 1.3 Relay**, **Argon2id Encrypted Local Vault**, **1 Device = 1 Akun**, serta **notifikasi & auto-update 1 perintah**.
 
