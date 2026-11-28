@@ -265,7 +265,9 @@ async def run_all_tests() -> None:
             assert bob_g[-1] == ("lab_tkj", "alice", post_kick_msg)
 
             # Even if Charlie sniffs a new post-kick group envelope, Charlie's old Sender Key CANNOT decrypt it!
-            new_env = v_alice.get_own_group_key("lab_tkj").encrypt(b"post-kick-test")
+            new_env = v_alice.get_own_group_key("lab_tkj").encrypt(
+                b"post-kick-test", signing_ik_priv=v_alice.ik_priv
+            )
             try:
                 old_ch_sk.decrypt(new_env, sender="alice", group_id="lab_tkj")
                 raise AssertionError("Kicked member's old Sender Key must NOT decrypt rotated key!")
@@ -352,13 +354,176 @@ async def run_all_tests() -> None:
             assert v_eph_check.get_history("#lab_tkj") == []
             print("[PASS] 11. Argon2id vault encryption + wrong-passphrase reject + ephemeral RAM-only")
 
+            # ------------------------------------------------------------------
+            # AUDIT REGRESSION PoCs (#1 - #7 from v1.3.0 Security Hardening)
+            # ------------------------------------------------------------------
+            import json
+            import time as _time
+            from cipherchat.client_core import SKD_PREFIX
+            from cipherchat.crypto import MAX_SKIPPED_TOTAL, RatchetSession, SenderKeyState
+
+            # Restore Bob's real key in server DB after Test 9 MITM test
+            con = sqlite3.connect(str(server_dir / "relay.db"))
+            with con:
+                con.execute(
+                    "UPDATE users SET identity_pub=?, signed_prekey_pub=?, signed_prekey_sig=? WHERE username='bob'",
+                    (b64e(v_bob.ik_pub), b64e(v_bob.spk_pub), b64e(v_bob.spk_sig)),
+                )
+            con.close()
+
+            # PoC #1: SKD Poisoning Attack (outsider Mallory tries to inject herself into #lab_tkj)
+            v_mal = LocalVault.create_new(
+                path=vault_dir / "mallory.vault", username="mallory", passphrase="mallory-pass"
+            )
+            c_mal = CipherChatClient(vault=v_mal, host="127.0.0.1", port=port, tls_pin=tls_pin)
+            await c_mal.register(device_hash=fake_dev("mallory"))
+
+            alice_alerts: list[str] = []
+            alice_alert_ev = asyncio.Event()
+            c_alice.on_security_alert = lambda m: (alice_alerts.append(m), alice_alert_ev.set())
+            mal_got_dm: list[dict] = []
+            c_mal.on_message = lambda s, m: mal_got_dm.append(m)
+
+            fake_skd = SKD_PREFIX + json.dumps(
+                {
+                    "group_id": "lab_tkj",
+                    "owner": "mallory",
+                    "members": ["alice", "bob", "mallory"],
+                    "key_id": "deadbeef12345678",
+                    "chain_key": b64e(b"\x42" * 32),
+                    "iteration": 0,
+                }
+            )
+            await c_mal._send_raw_dm("alice", fake_skd)
+            await asyncio.wait_for(alice_alert_ev.wait(), timeout=5.0)
+            assert any("SKD POISONING" in a for a in alice_alerts), alice_alerts
+            assert "mallory" not in v_alice.get_group("lab_tkj")["members"]
+            # Even after Alice sends a new group msg, Mallory MUST NOT receive Alice's Sender Key!
+            await c_alice.send_group_message("lab_tkj", "Secret still safe from Mallory")
+            await asyncio.sleep(0.2)
+            assert v_mal.get_group("lab_tkj") is None
+            print("[PASS] 12. PoC #1 (CRITICAL): SKD Poisoning blocked & zero group key leaked to outsider")
+
+            # PoC #3: Non-owner Bob cannot add Mallory to #lab_tkj, while Bob CAN still /group leave
+            try:
+                await c_bob.add_group_member("lab_tkj", "mallory")
+                raise AssertionError("Non-owner should NOT be allowed to add group members!")
+            except ClientError as exc:
+                assert "FORBIDDEN" in str(exc), str(exc)
+            print("[PASS] 13. PoC #3: Non-owner group_add_member blocked (owner-only enforced)")
+
+            # PoC #2: Stale Sender Key Rotation when Member (Bob) was OFFLINE during a Kick!
+            await c_alice.add_group_member("lab_tkj", "charlie")
+            await c_bob.send_group_message("lab_tkj", "Bob sends before going offline")
+            await asyncio.sleep(0.2)
+            bob_kid_before = v_bob.get_own_group_key("lab_tkj").key_id
+            ch_bob_sk_old = v_charlie.get_peer_group_key("lab_tkj", "bob", bob_kid_before)
+            assert ch_bob_sk_old is not None
+
+            # Bob goes OFFLINE -> Alice kicks Charlie -> Bob never received live member_removed event!
+            await c_bob.close()
+            await c_alice.remove_group_member("lab_tkj", "charlie")
+
+            # Bob comes back online and IMMEDIATELY sends in #lab_tkj (without manual /groups)
+            v_bob = LocalVault.open(path=vault_dir / "bob.vault", passphrase="bob-strong-pass")
+            c_bob = CipherChatClient(vault=v_bob, host="127.0.0.1", port=port, tls_pin=tls_pin)
+            await c_bob.login()
+            alice_gev.clear()
+            await c_bob.send_group_message("lab_tkj", "Bob post-offline-kick secret!")
+            await asyncio.wait_for(alice_gev.wait(), timeout=5.0)
+            bob_kid_after = v_bob.get_own_group_key("lab_tkj").key_id
+            assert bob_kid_after != bob_kid_before, "Bob failed to auto-rotate after offline kick!"
+            assert alice_g[-1] == ("lab_tkj", "bob", "Bob post-offline-kick secret!")
+            print("[PASS] 14. PoC #2 (HIGH): Offline-kick auto Sender Key rotation verified on reconnect")
+
+            # PoC #4: Insider + Colluding Relay Group Forgery blocked by Ed25519 Signature
+            alice_sk_copy = copy.deepcopy(v_alice.get_own_group_key("lab_tkj"))
+            # Attacker (holding Alice's symmetric chain_key!) signs with Bob's private key instead of Alice's
+            forged_env = alice_sk_copy.encrypt(b"Forged as Alice!", signing_ik_priv=v_bob.ik_priv)
+            bob_alice_sk = v_bob.get_peer_group_key("lab_tkj", "alice", alice_sk_copy.key_id)
+            assert bob_alice_sk is not None
+            try:
+                bob_alice_sk.decrypt(forged_env, sender="alice", group_id="lab_tkj")
+                raise AssertionError("Forged group message without Alice's Ed25519 sig must fail!")
+            except CryptoError as exc:
+                assert "signature" in str(exc).lower(), str(exc)
+            print("[PASS] 15. PoC #4: Ed25519 group sender signature blocks insider/relay forgery")
+
+            # PoC #5: Initial Handshake Replay Blocked Even After >5 Alt Sessions Evicted
+            hs_s1 = RatchetSession.init_as_initiator(
+                local_user="mallory",
+                peer_user="alice",
+                local_ik_pub=v_mal.ik_pub,
+                peer_ik_pub=v_alice.ik_pub,
+                local_spk_priv=v_mal.spk_priv,
+                peer_spk_pub=v_alice.spk_pub,
+            )
+            hs_env1 = hs_s1.encrypt(b"first-handshake-msg")
+            # Deliver handshake #1 to Alice
+            await c_alice._handle_incoming_message(
+                {"from": "mallory", "to": "alice", "envelope": hs_env1, "ts": 1.0}
+            )
+            # Evict hs_s1 from alt (create 7 newer sessions)
+            for idx in range(7):
+                sx = RatchetSession.init_as_initiator(
+                    local_user="mallory",
+                    peer_user="alice",
+                    local_ik_pub=v_mal.ik_pub,
+                    peer_ik_pub=v_alice.ik_pub,
+                    local_spk_priv=v_mal.spk_priv,
+                    peer_spk_pub=v_alice.spk_pub,
+                )
+                await c_alice._handle_incoming_message(
+                    {"from": "mallory", "to": "alice", "envelope": sx.encrypt(f"s{idx}".encode()), "ts": 2.0 + idx}
+                )
+            # Now replay evicted hs_env1 -> MUST be blocked by seen_handshakes ledger!
+            alice_alerts.clear()
+            await c_alice._handle_incoming_message(
+                {"from": "mallory", "to": "alice", "envelope": hs_env1, "ts": 99.0}
+            )
+            assert any("Handshake replay" in a for a in alice_alerts), f"Replay not blocked! {alice_alerts}"
+            print("[PASS] 16. PoC #5: Persistent handshake anti-replay ledger blocks post-eviction replay")
+
+            # PoC #6: Bounded mk_skipped Memory DoS Protection (<= MAX_SKIPPED_TOTAL)
+            sk_sender = SenderKeyState.create_fresh(
+                group_id="dos_test", sender="alice", sender_ik_pub=v_alice.ik_pub
+            )
+            sk_recv = SenderKeyState.from_distribution(
+                sender="alice",
+                sender_ik_pub=v_alice.ik_pub,
+                payload=sk_sender.export_distribution(),
+            )
+            for batch in range(8):  # 8 * 90 = 720 skipped keys > 500 cap
+                for _ in range(90):
+                    sk_sender.encrypt(b"skip", signing_ik_priv=v_alice.ik_priv)
+                env_jump = sk_sender.encrypt(f"jump-{batch}".encode(), signing_ik_priv=v_alice.ik_priv)
+                assert sk_recv.decrypt(env_jump, sender="alice", group_id="dos_test") == f"jump-{batch}".encode()
+            assert len(sk_recv.mk_skipped) <= MAX_SKIPPED_TOTAL, f"Unbounded mk_skipped: {len(sk_recv.mk_skipped)}"
+            print(f"[PASS] 17. PoC #6: mk_skipped bounded at {len(sk_recv.mk_skipped)} <= {MAX_SKIPPED_TOTAL} (Anti-DoS)")
+
+            # PoC #7: Cached Argon2id Vault Key Performance (20 saves in < 0.5s total!)
+            t0 = _time.perf_counter()
+            for _ in range(20):
+                v_alice.save()
+            elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 500.0, f"vault.save() too slow ({elapsed_ms:.1f}ms for 20 saves)!"
+            # Confirm vault still decrypts cleanly from disk with passphrase
+            v_recheck = LocalVault.open(path=vault_dir / "alice.vault", passphrase="alice-strong-pass")
+            assert v_recheck.username == "alice"
+            print(f"[PASS] 18. PoC #7: Cached Argon2id vault key (20 saves in {elapsed_ms:.1f}ms = {elapsed_ms/20:.2f}ms/save!)")
+
+            # Verify non-owner Bob can still /group leave cleanly
+            await c_bob.remove_group_member("lab_tkj", "bob")
+            assert v_bob.get_group("lab_tkj") is None
+
+            await c_mal.close()
             await c_alice.close()
             await c_bob.close()
             await c_charlie.close()
         finally:
             await server.stop()
 
-    print("\nALL 11 SECURITY, E2EE GROUP, DEVICE-LOCK & ANTI-ATTACK SUITES PASSED!")
+    print("\nALL 18 SECURITY, AUDIT-PoC, E2EE GROUP & PERFORMANCE SUITES PASSED!")
 
 
 if __name__ == "__main__":

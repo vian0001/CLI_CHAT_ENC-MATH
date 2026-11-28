@@ -1,4 +1,4 @@
-# CipherChat `v1.2.1` — End-to-End Encrypted CLI Messenger
+# CipherChat `v1.3.0` — End-to-End Encrypted CLI Messenger
 
 Aplikasi chat terminal bergaya **WhatsApp versi CLI** berbasis Python dengan enkripsi **Signal-style Double Ratchet (DM)** & **Sender Keys (Grup E2EE)**, **Zero-Knowledge TLS 1.3 Relay**, **Argon2id Encrypted Local Vault**, **1 Device = 1 Akun**, serta **notifikasi & auto-update 1 perintah**.
 
@@ -108,7 +108,7 @@ cd CLI_CHAT_ENC-MATH
 | **Identitas & Login** | `Ed25519` + 32-byte single-use Challenge-Response | **Passwordless login** — passphrase lokal tidak pernah dikirim ke server; anti-replay login. |
 | **Kontrol Akses** | **`device_hash UNIQUE`** + 1x username lock + per-IP rate limit + opsional `invite_mode on/off` | **1 Device = 1 Akun** tanpa ribet; admin bisa menyalakan mode Invite-Only kapan saja dari Console. |
 | **DM E2EE** | `X25519` ECDHE + Signal-style **Double Ratchet** (`HKDF-SHA256`) | **Forward Secrecy** & **Post-Compromise Security** (rotasi DH tiap balasan). |
-| **Group E2EE** | Signal-style **Sender Keys** (distribusi via Double Ratchet 1-on-1) | Relay tetap 100% zero-knowledge; **rotasi kunci otomatis** saat anggota keluar atau di-kick. |
+| **Group E2EE** | Signal-style **Sender Keys** + **Ed25519 per-message signature** | Distribusi via Double Ratchet, anti-SKD-poisoning (server-verified), anti-forgery, & auto-rotate saat kick (termasuk member offline). |
 | **Enkripsi Payload** | `ChaCha20-Poly1305` AEAD + **64-byte padding** + canonical AAD | Kerahasiaan, MAC integritas 128-bit, traffic-length hiding, anti-tamper & anti-replay. |
 | **Anti-MITM** | **48-digit Safety Number** + TOFU identity pinning + TLS SHA-256 pinning | Otomatis memblokir sesi jika server menukar public key atau sertifikat TLS. |
 | **Storage Lokal** | Vault `.vault` terenkripsi `Argon2id` (64 MiB) + `ChaCha20-Poly1305` atau `--ephemeral` | Nol plaintext di disk; mode `--ephemeral` menyimpan history hanya di RAM. |

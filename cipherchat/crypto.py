@@ -38,7 +38,20 @@ from cryptography.x509.oid import NameOID
 from .protocol import build_group_aad, build_message_aad
 
 MAX_SKIP = 100
+MAX_SKIPPED_TOTAL = 500
 PAD_BLOCK_SIZE = 64
+
+
+def _prune_skipped(mk_skipped: dict[str, bytes]) -> None:
+    """Cap skipped-key cache size FIFO to prevent unbounded vault/memory DoS."""
+    while len(mk_skipped) > MAX_SKIPPED_TOTAL:
+        oldest = next(iter(mk_skipped))
+        del mk_skipped[oldest]
+
+
+def group_sig_payload(aad: bytes, ct: bytes) -> bytes:
+    """Domain-separated Ed25519 signature input authenticating group sender & ciphertext."""
+    return b"cipherchat-grp-sig-v1:" + aad + b":" + ct
 
 
 class CryptoError(Exception):
@@ -536,6 +549,7 @@ class RatchetSession:
                 self.ckr, mk = kdf_ck(self.ckr)
                 self.mk_skipped[f"{dh_b64}:{self.nr}"] = mk
                 self.nr += 1
+            _prune_skipped(self.mk_skipped)
 
     def _dh_ratchet(self, peer_dh_pub: bytes) -> None:
         self.pn = self.ns
@@ -718,8 +732,8 @@ class SenderKeyState:
             iteration=int(payload["iteration"]),
         )
 
-    def encrypt(self, plaintext: bytes) -> dict[str, Any]:
-        """Advance sender chain key once and return an AEAD group envelope."""
+    def encrypt(self, plaintext: bytes, *, signing_ik_priv: bytes) -> dict[str, Any]:
+        """Advance sender chain key once and return an Ed25519-signed AEAD group envelope."""
         it = self.iteration
         self.chain_key, mk = kdf_ck(self.chain_key)
         self.iteration += 1
@@ -733,15 +747,17 @@ class SenderKeyState:
         )
         ct = aead_encrypt(mk, plaintext, aad)
         del mk
+        sig = ed25519_sign(signing_ik_priv, group_sig_payload(aad, ct))
         return {
             "group": self.group_id,
             "kid": self.key_id,
             "iter": it,
             "ct": b64e(ct),
+            "sig": b64e(sig),
         }
 
     def decrypt(self, envelope: dict[str, Any], *, sender: str, group_id: str) -> bytes:
-        """Verify AAD + anti-replay + Poly1305 MAC, ratchet sender chain, and decrypt."""
+        """Verify Ed25519 sender signature + AAD + anti-replay + Poly1305 MAC, ratchet, and decrypt."""
         if str(envelope.get("group")) != self.group_id or group_id != self.group_id:
             raise CryptoError("Group ID mismatch.")
         if sender != self.sender:
@@ -752,8 +768,10 @@ class SenderKeyState:
         it = int(envelope["iter"])
         ct = b64d(str(envelope["ct"]))
 
-        if it in self.seen_iters:
-            raise CryptoError(f"Replay attack detected in group #{self.group_id} (iter={it}).")
+        sig_b64 = envelope.get("sig")
+        if not sig_b64 or not isinstance(sig_b64, str):
+            raise CryptoError("Missing Ed25519 sender signature on group message!")
+        sig = b64d(sig_b64)
 
         aad = build_group_aad(
             group_id=self.group_id,
@@ -762,6 +780,16 @@ class SenderKeyState:
             iteration=it,
             ik_from_b64=b64e(self.sender_ik_pub),
         )
+
+        # Verify asymmetric Ed25519 sender authenticity BEFORE touching ratchet state!
+        if not ed25519_verify(self.sender_ik_pub, sig, group_sig_payload(aad, ct)):
+            raise CryptoError(
+                f"Group Ed25519 signature verification FAILED for @{sender}! "
+                "Kemungkinan pemalsuan pengirim oleh insider/relay."
+            )
+
+        if it in self.seen_iters:
+            raise CryptoError(f"Replay attack detected in group #{self.group_id} (iter={it}).")
 
         it_key = str(it)
         if it_key in self.mk_skipped:
@@ -782,6 +810,7 @@ class SenderKeyState:
                 self.chain_key, skipped_mk = kdf_ck(self.chain_key)
                 self.mk_skipped[str(self.iteration)] = skipped_mk
                 self.iteration += 1
+            _prune_skipped(self.mk_skipped)
             self.chain_key, mk = kdf_ck(self.chain_key)
             self.iteration += 1
             pt = aead_decrypt(mk, ct, aad)

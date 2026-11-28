@@ -1061,8 +1061,8 @@ const server = tls.createServer(
           return;
         }
         const info = storage.getGroup(gid);
-        if (!info || !info.members.includes(authedUser)) {
-          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: `Kamu bukan anggota grup '#${gid}'.` });
+        if (!info || authedUser !== info.owner) {
+          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: `Hanya owner grup '#${gid}' yang boleh menambah anggota.` });
           return;
         }
         if (!storage.userExists(target)) {

@@ -84,12 +84,16 @@ class LocalVault:
         self,
         *,
         path: Path,
-        passphrase: str,
+        vault_key: bytes,
+        salt: bytes,
+        kdf_params: dict[str, Any],
         data: dict[str, Any],
         ephemeral: bool = False,
     ) -> None:
         self.path = path
-        self._passphrase = passphrase
+        self._vault_key = vault_key
+        self._salt = salt
+        self._kdf_params = kdf_params
         self.data = data
         self.ephemeral = ephemeral
 
@@ -145,13 +149,32 @@ class LocalVault:
                 "spk_pub": b64e(spk_pub),
                 "spk_sig": b64e(spk_sig),
             },
-            "peers": {},      # peer -> {ik_pub, spk_pub, spk_sig, safety_number, verified}
-            "sessions": {},   # peer -> {"active": dict|None, "alt": {sid: dict}}
-            "groups": {},     # group_id -> {owner, members, own_key, peer_keys: {user: {kid: dict}}, distributed_to: [user]}
-            "history": {},    # peer or "#group_id" -> [{from, text, ts, verified, offline}]
-            "tls_pins": {},   # "host:port" -> sha256_hex
+            "peers": {},             # peer -> {ik_pub, spk_pub, spk_sig, safety_number, verified}
+            "sessions": {},          # peer -> {"active": dict|None, "alt": {sid: dict}}
+            "seen_handshakes": {},   # peer -> ["sid:init_ek_b64", ...] (anti-handshake-replay ledger)
+            "groups": {},            # group_id -> {owner, members, own_key, peer_keys, distributed_to}
+            "history": {},           # peer or "#group_id" -> [{from, text, ts, verified, offline}]
+            "tls_pins": {},          # "host:port" -> sha256_hex
         }
-        vault = cls(path=path, passphrase=passphrase, data=data, ephemeral=ephemeral)
+        salt = os.urandom(16)
+        if HAS_ARGON2:
+            kdf_params: dict[str, Any] = {
+                "kdf": "argon2id",
+                "t": ARGON2_TIME_COST,
+                "m": ARGON2_MEMORY_KIB,
+                "p": ARGON2_PARALLELISM,
+            }
+        else:
+            kdf_params = {"kdf": "scrypt", "n": 16384, "r": 8, "p": 1}
+        vault_key = _derive_vault_key(passphrase, salt, kdf_params)
+        vault = cls(
+            path=path,
+            vault_key=vault_key,
+            salt=salt,
+            kdf_params=kdf_params,
+            data=data,
+            ephemeral=ephemeral,
+        )
         vault.save()
         return vault
 
@@ -165,11 +188,12 @@ class LocalVault:
             ct = b64d(wrapper["ciphertext"])
             salt = b64d(header["salt"])
             nonce = b64d(header["nonce"])
+            kdf_params = dict(header["kdf_params"])
             aad = canonical_json_bytes(header)
         except Exception as exc:
             raise VaultError("Format file vault rusak.") from exc
 
-        key = _derive_vault_key(passphrase, salt, header["kdf_params"])
+        key = _derive_vault_key(passphrase, salt, kdf_params)
         try:
             plaintext = ChaCha20Poly1305(key).decrypt(nonce, ct, aad)
         except InvalidTag as exc:
@@ -177,40 +201,35 @@ class LocalVault:
 
         data = json.loads(plaintext.decode("utf-8"))
         data.setdefault("groups", {})
-        return cls(path=path, passphrase=passphrase, data=data, ephemeral=ephemeral)
+        data.setdefault("seen_handshakes", {})
+        return cls(
+            path=path,
+            vault_key=key,
+            salt=salt,
+            kdf_params=kdf_params,
+            data=data,
+            ephemeral=ephemeral,
+        )
 
     def save(self) -> None:
-        """Persist encrypted vault atomically. In ephemeral mode, strips chat history from disk."""
+        """Persist encrypted vault atomically using cached Argon2id key + fresh 96-bit nonce."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         to_persist = self.data
         if self.ephemeral:
-            # Never leak chat history to disk in ephemeral mode
             to_persist = dict(self.data)
             to_persist["history"] = {}
 
-        salt = os.urandom(16)
         nonce = os.urandom(12)
-        if HAS_ARGON2:
-            kdf_params: dict[str, Any] = {
-                "kdf": "argon2id",
-                "t": ARGON2_TIME_COST,
-                "m": ARGON2_MEMORY_KIB,
-                "p": ARGON2_PARALLELISM,
-            }
-        else:
-            kdf_params = {"kdf": "scrypt", "n": 16384, "r": 8, "p": 1}
-
         header = {
             "v": VAULT_VERSION,
             "username": self.username,
-            "salt": b64e(salt),
+            "salt": b64e(self._salt),
             "nonce": b64e(nonce),
-            "kdf_params": kdf_params,
+            "kdf_params": self._kdf_params,
         }
-        key = _derive_vault_key(self._passphrase, salt, kdf_params)
         aad = canonical_json_bytes(header)
         plaintext = json.dumps(to_persist, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        ct = ChaCha20Poly1305(key).encrypt(nonce, plaintext, aad)
+        ct = ChaCha20Poly1305(self._vault_key).encrypt(nonce, plaintext, aad)
 
         wrapper = {"header": header, "ciphertext": b64e(ct)}
         tmp_path = self.path.with_suffix(".vault.tmp")
@@ -268,6 +287,20 @@ class LocalVault:
             oldest = next(iter(alt_map))
             del alt_map[oldest]
         self.save()
+
+    # ---- Persistent Initial-Handshake Anti-Replay Ledger ----
+
+    def has_seen_handshake(self, peer: str, token: str) -> bool:
+        bucket = self.data.setdefault("seen_handshakes", {}).get(peer, [])
+        return token in bucket
+
+    def record_seen_handshake(self, peer: str, token: str) -> None:
+        bucket = self.data.setdefault("seen_handshakes", {}).setdefault(peer, [])
+        if token not in bucket:
+            bucket.append(token)
+            if len(bucket) > 5000:
+                del bucket[: len(bucket) - 5000]
+            self.save()
 
     # ---- Encrypted History ----
 

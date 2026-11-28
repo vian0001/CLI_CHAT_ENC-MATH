@@ -83,6 +83,7 @@ class CipherChatClient:
         self.connected_tls_fingerprint: str = ""
 
         self.online_users: set[str] = set()
+        self._synced_groups: set[str] = set()
         self._closing: bool = False
         self._recv_task: asyncio.Task[None] | None = None
         self._inbound_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -509,12 +510,18 @@ class CipherChatClient:
             sid = str(envelope.get("sid", ""))
             session = self.vault.get_session_by_id(sender, sid)
             make_active = True
+            new_hs_token: str | None = None
 
             if session is None:
                 init_ek_b64 = envelope.get("init_ek")
                 if not init_ek_b64:
                     raise CryptoError(
                         f"Pesan dari '{sender}' tidak memiliki handshake init_ek untuk session baru."
+                    )
+                new_hs_token = f"{sid}:{init_ek_b64}"
+                if self.vault.has_seen_handshake(sender, new_hs_token):
+                    raise CryptoError(
+                        f"Handshake replay attack detected! Sesi lama ({sid}) sudah pernah digunakan."
                     )
                 session = RatchetSession.init_as_responder(
                     session_id=sid,
@@ -533,6 +540,8 @@ class CipherChatClient:
 
             pt_bytes = session.decrypt(envelope, sender=sender, recipient=self.vault.username)
             text = pt_bytes.decode("utf-8")
+            if new_hs_token is not None:
+                self.vault.record_seen_handshake(sender, new_hs_token)
             self.vault.save_session(sender, session, make_active=make_active)
 
             # Intercept internal E2EE Sender Key Distribution control messages transparently!
@@ -567,6 +576,21 @@ class CipherChatClient:
 
     # ---- Signal-Style Sender-Keys E2EE Group Chat ----
 
+    async def fetch_group_info(self, group_raw: str) -> dict[str, Any]:
+        """Fetch authoritative group membership from Relay Server (never trust peer SKD claims)."""
+        assert self.writer is not None
+        gid = normalize_group_id(group_raw)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._group_futures[gid] = fut
+        await send_frame(self.writer, {"type": "group_info", "group_id": gid})
+        info = await asyncio.wait_for(fut, timeout=10.0)
+        self.vault.upsert_group_meta(
+            gid, owner=str(info["owner"]), members=list(info["members"])
+        )
+        self._synced_groups.add(gid)
+        return info
+
     async def _distribute_own_sender_key(
         self,
         group_id: str,
@@ -580,6 +604,13 @@ class CipherChatClient:
 
         state = self.vault.get_own_group_key(group_id)
         already = set(g.get("distributed_to", []))
+        target_set = set(recipients) - {self.vault.username}
+
+        # CRITICAL FIX #2: If ANY previous key holder is no longer in group (e.g. kicked while
+        # we were offline), force immediate Sender Key rotation before encrypting any new message!
+        if already - target_set:
+            rotate = True
+
         if state is None or rotate:
             state = SenderKeyState.create_fresh(
                 group_id=group_id,
@@ -589,16 +620,11 @@ class CipherChatClient:
             already = set()
             self.vault.save_own_group_key(group_id, state, distributed_to=[])
 
-        payload = {
-            **state.export_distribution(),
-            "owner": g.get("owner", self.vault.username),
-            "members": g.get("members", [self.vault.username]),
-        }
+        # Minimal cryptographic distribution payload only (NO untrusted members/owner fields!)
+        payload = state.export_distribution()
         wire_text = SKD_PREFIX + json.dumps(payload, separators=(",", ":"))
 
-        for target in recipients:
-            if target == self.vault.username:
-                continue
+        for target in sorted(target_set):
             if not rotate and target in already:
                 continue
             await self._send_raw_dm(target, wire_text)
@@ -613,15 +639,40 @@ class CipherChatClient:
         peer_info: dict[str, Any],
         json_str: str,
     ) -> None:
+        """Process incoming Sender Key Distribution safely against SKD Poisoning (Fix #1).
+
+        NEVER trusts membership lists from peer DM payloads. Verifies authoritative
+        membership against local cache or Relay `group_info` RPC before accepting any key.
+        """
         payload = json.loads(json_str)
         gid = normalize_group_id(str(payload["group_id"]))
-        owner = str(payload.get("owner", sender))
-        members = [str(m) for m in payload.get("members", [self.vault.username, sender])]
-        if self.vault.username not in members:
-            members.append(self.vault.username)
 
         existed_before = self.vault.get_group(gid) is not None
-        self.vault.upsert_group_meta(gid, owner=owner, members=members)
+        g = self.vault.get_group(gid)
+
+        # If group unknown locally or sender not in cached members, ask authoritative server first
+        # (handles legitimate offline group-adds while strictly blocking SKD poisoning attacks!)
+        if g is None or sender not in g.get("members", []):
+            try:
+                info = await self.fetch_group_info(gid)
+                g = self.vault.get_group(gid)
+            except ClientError:
+                if self.on_security_alert:
+                    self.on_security_alert(
+                        f"[BLOCKED SKD POISONING] @{sender} mengirim Sender Key palsu untuk grup #{gid}!"
+                    )
+                return
+
+        if (
+            g is None
+            or self.vault.username not in g.get("members", [])
+            or sender not in g.get("members", [])
+        ):
+            if self.on_security_alert:
+                self.on_security_alert(
+                    f"[BLOCKED SKD POISONING] @{sender} bukan anggota resmi grup #{gid} — kunci ditolak!"
+                )
+            return
 
         sk = SenderKeyState.from_distribution(
             sender=sender,
@@ -635,8 +686,8 @@ class CipherChatClient:
                 {
                     "event": "synced",
                     "group_id": gid,
-                    "owner": owner,
-                    "members": sorted(set(members)),
+                    "owner": str(g.get("owner", "")),
+                    "members": list(g.get("members", [])),
                 }
             )
 
@@ -653,10 +704,11 @@ class CipherChatClient:
             gid = str(g["group_id"])
             server_ids.add(gid)
             self.vault.upsert_group_meta(gid, owner=str(g["owner"]), members=list(g["members"]))
-        # Prune local groups we are no longer a member of
+            self._synced_groups.add(gid)
         for local_gid in list(self.vault.list_groups()):
             if local_gid not in server_ids:
                 self.vault.delete_group(local_gid)
+                self._synced_groups.discard(local_gid)
         return groups
 
     async def create_group(self, group_raw: str) -> dict[str, Any]:
@@ -668,7 +720,7 @@ class CipherChatClient:
         await send_frame(self.writer, {"type": "group_create", "group_id": gid})
         info = await asyncio.wait_for(fut, timeout=10.0)
         self.vault.upsert_group_meta(gid, owner=str(info["owner"]), members=list(info["members"]))
-        # Initialize fresh Sender Key immediately
+        self._synced_groups.add(gid)
         fresh = SenderKeyState.create_fresh(
             group_id=gid, sender=self.vault.username, sender_ik_pub=self.vault.ik_pub
         )
@@ -688,7 +740,7 @@ class CipherChatClient:
         info = await asyncio.wait_for(fut, timeout=10.0)
         members = list(info["members"])
         self.vault.upsert_group_meta(gid, owner=str(info["owner"]), members=members)
-        # Distribute our Sender Key over pairwise Double Ratchet to the newly added member
+        self._synced_groups.add(gid)
         await self._distribute_own_sender_key(gid, members, rotate=False)
         return info
 
@@ -706,25 +758,29 @@ class CipherChatClient:
         info = await asyncio.wait_for(fut, timeout=10.0)
         if target == self.vault.username:
             self.vault.delete_group(gid)
+            self._synced_groups.discard(gid)
         else:
             members = list(info.get("members", []))
             self.vault.upsert_group_meta(gid, owner=str(info.get("owner", "")), members=members)
-            # Rotate our Sender Key immediately so kicked member cannot decrypt future messages!
             await self._distribute_own_sender_key(gid, members, rotate=True)
         return info
 
     async def send_group_message(self, group_raw: str, text: str) -> dict[str, Any]:
-        """Encrypt message once with Sender Key Chain Ratchet and fan-out via Zero-Knowledge Relay."""
+        """Encrypt & Ed25519-sign group message after syncing fresh membership (handles offline kicks)."""
         assert self.writer is not None
         gid = normalize_group_id(group_raw)
+
+        # Ensure membership was synced on this connection so offline kicks trigger key rotation!
+        if gid not in self._synced_groups:
+            await self.fetch_group_info(gid)
+
         g = self.vault.get_group(gid)
         if g is None:
             raise ClientError(f"Grup '#{gid}' tidak ditemukan.")
 
         members = list(g.get("members", []))
-        # Ensure all current members have received our active Sender Key via pairwise Double Ratchet
         state = await self._distribute_own_sender_key(gid, members, rotate=False)
-        envelope = state.encrypt(text.encode("utf-8"))
+        envelope = state.encrypt(text.encode("utf-8"), signing_ik_priv=self.vault.ik_priv)
         self.vault.save_own_group_key(gid, state)
 
         msg_id = secrets.token_hex(8)

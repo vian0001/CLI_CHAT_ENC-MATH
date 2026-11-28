@@ -1092,10 +1092,10 @@ class RelayServer:
                         await send_frame(writer, {"type": "error", "code": "BAD_PAYLOAD", "message": str(exc)})
                         continue
                     info = self.storage.get_group(gid)
-                    if not info or authed_user not in info["members"]:
+                    if not info or authed_user != info["owner"]:
                         await send_frame(
                             writer,
-                            {"type": "error", "code": "FORBIDDEN", "message": f"Kamu bukan anggota grup '#{gid}'."},
+                            {"type": "error", "code": "FORBIDDEN", "message": f"Hanya owner grup '#{gid}' yang boleh menambah anggota."},
                         )
                         continue
                     if not self.storage.user_exists(target):
