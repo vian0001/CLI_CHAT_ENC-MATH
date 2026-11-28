@@ -1,4 +1,4 @@
-"""Interactive Login / Register (1 Device = 1 Account + Single-Use Invite) Launcher."""
+"""Interactive Login / Register (1 Device = 1 Account, Zero-Config Default) Launcher."""
 
 from __future__ import annotations
 
@@ -10,12 +10,16 @@ import os
 import sys
 from pathlib import Path
 
-from cipherchat.client_core import CipherChatClient, ClientError, SecurityAlertError
+from cipherchat.client_core import (
+    CipherChatClient,
+    ClientError,
+    InviteRequiredError,
+    SecurityAlertError,
+)
 from cipherchat.crypto import format_fingerprint
 from cipherchat.protocol import ProtocolError, normalize_invite_code, normalize_username
 from cipherchat.tui import CipherChatTUI
 from cipherchat.vault import LocalVault, VaultError
-
 
 DEFAULT_RELAY_HOST = "node.bimxyz.my.id"
 DEFAULT_RELAY_PORT = 3051
@@ -38,7 +42,6 @@ def parse_args() -> argparse.Namespace:
     cfg = _load_default_config()
     default_host = os.environ.get("CIPHERCHAT_HOST") or str(cfg.get("host", DEFAULT_RELAY_HOST))
     default_port = int(os.environ.get("CIPHERCHAT_PORT") or cfg.get("port", DEFAULT_RELAY_PORT))
-    # Only apply embedded default TLS pin when connecting to the built-in default relay
     if "CIPHERCHAT_TLS_PIN" in os.environ:
         default_pin = os.environ["CIPHERCHAT_TLS_PIN"] or None
     elif "tls_pin" in cfg:
@@ -68,7 +71,6 @@ def parse_args() -> argparse.Namespace:
         help="Mode RAM-only: jangan simpan history chat ke disk",
     )
     args = parser.parse_args()
-    # If user explicitly overrode --host or --port via CLI without passing --tls-pin, don't force default relay's pin
     if (
         (args.host != default_host or args.port != default_port)
         and args.tls_pin == default_pin
@@ -111,10 +113,9 @@ async def _connect_and_auth(
 
 async def run_wizard(args: argparse.Namespace) -> None:
     print("=" * 64)
-    print("  CIPHERCHAT — E2EE CLI MESSENGER (Ed25519 + Double Ratchet)")
+    print("  CIPHERCHAT — E2EE CLI MESSENGER (DM + Encrypted Group Chat)")
     print("=" * 64)
     print(f"  Relay Target : tls://{args.host}:{args.port}")
-    print(f"  Vault Dir    : {args.vault_dir}")
     print(f"  History Mode : {'EPHEMERAL (RAM-only)' if args.ephemeral else 'Argon2id Encrypted Vault'}")
 
     existing = _list_local_vaults(args.vault_dir)
@@ -125,7 +126,7 @@ async def run_wizard(args: argparse.Namespace) -> None:
     if existing:
         print("  [2] Register (TERKUNCI — device ini sudah memiliki akun)")
     else:
-        print("  [2] Register (1x per device — wajib Kode Invite dari admin)")
+        print("  [2] Register (daftar akun baru — limit 1x per device)")
     print("-" * 64)
 
     choice = input("Pilih [1/2]: ").strip()
@@ -153,12 +154,9 @@ async def run_wizard(args: argparse.Namespace) -> None:
 
     vault_path = args.vault_dir / f"{username}.vault"
     created_temp_vault = False
-    invite_code = ""
 
     try:
         if choice == "2":
-            raw_inv = input("Kode Invite (1x pakai, contoh INV-A1B2-C3D4-E5F6): ").strip()
-            invite_code = normalize_invite_code(raw_inv)
             pw1 = getpass.getpass("Buat passphrase vault lokal (min 6 char, tidak dikirim ke server): ")
             pw2 = getpass.getpass("Ulangi passphrase lokal: ")
             if pw1 != pw2:
@@ -172,7 +170,26 @@ async def run_wizard(args: argparse.Namespace) -> None:
                 ephemeral=args.ephemeral,
             )
             created_temp_vault = True
-            mode = "register"
+            try:
+                client = await _connect_and_auth(
+                    mode="register",
+                    vault=vault,
+                    host=args.host,
+                    port=args.port,
+                    tls_pin=args.tls_pin,
+                )
+            except InviteRequiredError:
+                print("\n[INFO] Server sedang dalam mode Invite-Only.")
+                raw_inv = input("Masukkan Kode Invite dari admin (INV-XXXX-XXXX-XXXX): ").strip()
+                clean_inv = normalize_invite_code(raw_inv)
+                client = await _connect_and_auth(
+                    mode="register",
+                    vault=vault,
+                    host=args.host,
+                    port=args.port,
+                    tls_pin=args.tls_pin,
+                    invite_code=clean_inv,
+                )
         else:
             if not vault_path.exists():
                 print(
@@ -183,16 +200,13 @@ async def run_wizard(args: argparse.Namespace) -> None:
             pw = getpass.getpass("Passphrase vault lokal: ")
             print("[KDF] Unlocking Argon2id vault locally...")
             vault = LocalVault.open(path=vault_path, passphrase=pw, ephemeral=args.ephemeral)
-            mode = "login"
-
-        client = await _connect_and_auth(
-            mode=mode,
-            vault=vault,
-            host=args.host,
-            port=args.port,
-            tls_pin=args.tls_pin,
-            invite_code=invite_code,
-        )
+            client = await _connect_and_auth(
+                mode="login",
+                vault=vault,
+                host=args.host,
+                port=args.port,
+                tls_pin=args.tls_pin,
+            )
     except (ProtocolError, VaultError, ClientError, SecurityAlertError, OSError) as exc:
         print(f"\n[ERROR] {exc}")
         if created_temp_vault and vault_path.exists():

@@ -1,13 +1,13 @@
 /**
  * CipherChat Zero-Knowledge TLS 1.3 Relay Server (Node.js 22+/26, Zero External Dependencies).
  *
- * Opsi B Hardened Access Control:
- * - Strict 1 Device = 1 Account (`device_hash TEXT NOT NULL UNIQUE`)
- * - Strict 1x Register per username & keypair (`username PRIMARY KEY`, `identity_pub UNIQUE`)
- * - Server-side Single-Use Invite Code (48-bit CSPRNG, hashed SHA-256 in SQLite,
- *   atomic transaction so failed attempts never burn an invite code)
- * - Interactive Admin Console via stdin (Pterodactyl Console):
- *     invite [n] | invites | users | revoke <INV-...> | help
+ * Features:
+ * - Strict 1 Device = 1 Account (`device_hash UNIQUE`) + 1x username/keypair lock
+ * - Open frictionless registration by default (with per-IP anti-spam rate limit),
+ *   plus live-toggleable Single-Use Invite Code mode (`REQUIRE_INVITE=1` or Console `invite_mode on/off`)
+ * - Zero-Knowledge E2EE 1-on-1 DM & Sender-Keys Group blind routing + unified FIFO offline queue
+ * - Interactive Pterodactyl Admin Console:
+ *     invite_mode on/off | invite [n] | invites | users | groups | revoke <CODE> | help
  */
 
 import crypto from "node:crypto";
@@ -20,7 +20,11 @@ import { execFileSync } from "node:child_process";
 const MAX_FRAME_BYTES = 1024 * 1024;
 const CHALLENGE_TTL_MS = 30_000;
 const MAX_AUTH_FAILURES = 5;
+const IP_REG_WINDOW_MS = 3600_000;
+const IP_REG_MAX_PER_WINDOW = 6;
+
 const USERNAME_RE = /^[a-z0-9_.-]{3,24}$/;
+const GROUP_ID_RE = /^[a-z0-9_-]{2,24}$/;
 const DEVICE_HASH_RE = /^[0-9a-f]{64}$/;
 const INVITE_CODE_RE = /^INV-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -28,6 +32,10 @@ const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), "server_data"));
 const HOST = process.env.HOST || "0.0.0.0";
 const PORT = Number(process.env.SERVER_PORT || process.env.PORT || "8443");
+
+let requireInvite = ["1", "true", "yes", "on"].includes(
+  String(process.env.REQUIRE_INVITE || "0").trim().toLowerCase()
+);
 
 function log(msg) {
   const ts = new Date().toISOString().slice(11, 19);
@@ -38,6 +46,14 @@ function normalizeUsername(raw) {
   const clean = String(raw ?? "").trim().toLowerCase();
   if (!USERNAME_RE.test(clean)) {
     throw new Error("Username harus 3-24 karakter (huruf kecil, angka, _, ., -).");
+  }
+  return clean;
+}
+
+function normalizeGroupId(raw) {
+  const clean = String(raw ?? "").trim().replace(/^#+/, "").toLowerCase();
+  if (!GROUP_ID_RE.test(clean)) {
+    throw new Error("Nama grup harus 2-24 karakter (huruf kecil, angka, _, -).");
   }
   return clean;
 }
@@ -105,7 +121,7 @@ function registerProofPayload(username, challenge, spkPub, deviceHash, inviteCod
     challenge,
     Buffer.from(":", "utf8"),
     spkPub,
-    Buffer.from(`:${deviceHash.toLowerCase()}:${inviteCode.toUpperCase()}`, "utf8"),
+    Buffer.from(`:${deviceHash.toLowerCase()}:${String(inviteCode || "").toUpperCase()}`, "utf8"),
   ]);
 }
 
@@ -125,7 +141,7 @@ function sendFrame(socket, payload) {
 }
 
 // ---------------------------------------------------------------------------
-// Persistent Storage (Native node:sqlite with atomic transaction + JSON fallback)
+// Persistent Storage (Native node:sqlite with safe schema migration + JSON fallback)
 // ---------------------------------------------------------------------------
 
 async function createStorage(dataDir) {
@@ -151,15 +167,36 @@ async function createStorage(dataDir) {
         used_by TEXT DEFAULT NULL,
         used_at REAL DEFAULT NULL
       );
+      CREATE TABLE IF NOT EXISTS groups (
+        group_id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        created_at REAL NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS group_members (
+        group_id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        joined_at REAL NOT NULL,
+        PRIMARY KEY (group_id, username)
+      );
       CREATE TABLE IF NOT EXISTS offline_queue (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         recipient TEXT NOT NULL,
         sender TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'dm',
+        group_id TEXT DEFAULT NULL,
         envelope_json TEXT NOT NULL,
         queued_at REAL NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_offline_recipient ON offline_queue(recipient, id);
     `);
+
+    const qCols = new Set(db.prepare("PRAGMA table_info(offline_queue)").all().map((r) => r.name));
+    if (!qCols.has("kind")) {
+      db.exec("ALTER TABLE offline_queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'dm'");
+    }
+    if (!qCols.has("group_id")) {
+      db.exec("ALTER TABLE offline_queue ADD COLUMN group_id TEXT DEFAULT NULL");
+    }
 
     const stmtUserExists = db.prepare("SELECT 1 FROM users WHERE username = ?");
     const stmtDeviceExists = db.prepare("SELECT 1 FROM users WHERE device_hash = ?");
@@ -185,39 +222,58 @@ async function createStorage(dataDir) {
     const stmtListInvites = db.prepare(
       "SELECT code_hint, created_at, used_by, used_at FROM invites ORDER BY created_at DESC"
     );
-    const stmtCountUsers = db.prepare("SELECT COUNT(*) AS c FROM users");
-    const stmtCountInvites = db.prepare("SELECT COUNT(*) AS c FROM invites");
     const stmtInsertUser = db.prepare(
       "INSERT INTO users (username, identity_pub, signed_prekey_pub, signed_prekey_sig, device_hash, registered_at, register_count) VALUES (?, ?, ?, ?, ?, ?, 1)"
     );
+    const stmtInsertGroup = db.prepare(
+      "INSERT INTO groups (group_id, owner, created_at) VALUES (?, ?, ?)"
+    );
+    const stmtInsertMember = db.prepare(
+      "INSERT OR IGNORE INTO group_members (group_id, username, joined_at) VALUES (?, ?, ?)"
+    );
+    const stmtGetGroup = db.prepare("SELECT group_id, owner FROM groups WHERE group_id = ?");
+    const stmtGetMembers = db.prepare(
+      "SELECT username FROM group_members WHERE group_id = ? ORDER BY joined_at ASC, username ASC"
+    );
+    const stmtListUserGroups = db.prepare(
+      "SELECT group_id FROM group_members WHERE username = ? ORDER BY group_id ASC"
+    );
+    const stmtListAllGroups = db.prepare("SELECT group_id FROM groups ORDER BY created_at ASC");
+    const stmtDelMember = db.prepare(
+      "DELETE FROM group_members WHERE group_id = ? AND username = ?"
+    );
+    const stmtDelGroup = db.prepare("DELETE FROM groups WHERE group_id = ?");
+    const stmtUpdateOwner = db.prepare("UPDATE groups SET owner = ? WHERE group_id = ?");
     const stmtEnqueue = db.prepare(
-      "INSERT INTO offline_queue (recipient, sender, envelope_json, queued_at) VALUES (?, ?, ?, ?)"
+      "INSERT INTO offline_queue (recipient, sender, kind, group_id, envelope_json, queued_at) VALUES (?, ?, ?, ?, ?, ?)"
     );
     const stmtPopRead = db.prepare(
-      "SELECT id, sender, envelope_json, queued_at FROM offline_queue WHERE recipient = ? ORDER BY id ASC"
+      "SELECT id, sender, kind, group_id, envelope_json, queued_at FROM offline_queue WHERE recipient = ? ORDER BY id ASC"
     );
     const stmtPopDel = db.prepare("DELETE FROM offline_queue WHERE id = ?");
+
+    const getGroup = (gid) => {
+      const g = stmtGetGroup.get(gid);
+      if (!g) return null;
+      const members = stmtGetMembers.all(gid).map((r) => String(r.username));
+      return { group_id: String(g.group_id), owner: String(g.owner), members };
+    };
 
     return {
       backend: `node:sqlite (${dbPath})`,
       createInvite(customCode = null) {
         const token = customCode ? normalizeInviteCode(customCode) : generateInviteCode();
-        const hint = `${token.slice(0, 9)}****-****`;
-        stmtInsertInvite.run(hashInviteCode(token), hint, Date.now() / 1000);
+        stmtInsertInvite.run(hashInviteCode(token), `${token.slice(0, 9)}****-****`, Date.now() / 1000);
         return token;
       },
       isInviteValid(code) {
         return Boolean(stmtInviteValid.get(hashInviteCode(code)));
       },
       revokeInvite(code) {
-        const res = stmtRevokeInvite.run(hashInviteCode(code));
-        return Number(res.changes || 0) > 0;
+        return Number(stmtRevokeInvite.run(hashInviteCode(code)).changes || 0) > 0;
       },
       listInvites() {
         return stmtListInvites.all();
-      },
-      countUsersAndInvites() {
-        return [Number(stmtCountUsers.get().c), Number(stmtCountInvites.get().c)];
       },
       userExists(u) {
         return Boolean(stmtUserExists.get(u));
@@ -241,15 +297,17 @@ async function createStorage(dataDir) {
         signed_prekey_sig,
         device_hash,
         invite_code,
+        need_invite,
       }) {
         const now = Date.now() / 1000;
-        const codeHash = hashInviteCode(invite_code);
         db.exec("BEGIN IMMEDIATE");
         try {
-          const upd = stmtConsumeInvite.run(username, now, codeHash);
-          if (Number(upd.changes || 0) !== 1) {
-            db.exec("ROLLBACK");
-            return [false, "INVALID_INVITE", "Kode invite tidak valid atau sudah terpakai (1x pakai)."];
+          if (need_invite) {
+            const upd = stmtConsumeInvite.run(username, now, hashInviteCode(invite_code));
+            if (Number(upd.changes || 0) !== 1) {
+              db.exec("ROLLBACK");
+              return [false, "INVALID_INVITE", "Kode invite tidak valid atau sudah terpakai (1x pakai)."];
+            }
           }
           stmtInsertUser.run(
             username,
@@ -280,15 +338,53 @@ async function createStorage(dataDir) {
               `Username '${username}' sudah terdaftar (limit 1x register per akun). Gunakan Login dengan vault key asli.`,
             ];
           }
-          return [
-            false,
-            "ALREADY_REGISTERED",
-            "Identity key ini sudah terikat pada akun lain (1 keypair = 1 akun).",
-          ];
+          return [false, "ALREADY_REGISTERED", "Identity key ini sudah terikat pada akun lain (1 keypair = 1 akun)."];
         }
       },
-      enqueueOffline({ recipient, sender, envelope }) {
-        stmtEnqueue.run(recipient, sender, JSON.stringify(envelope), Date.now() / 1000);
+      createGroup(groupId, owner) {
+        const now = Date.now() / 1000;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          stmtInsertGroup.run(groupId, owner, now);
+          stmtInsertMember.run(groupId, owner, now);
+          db.exec("COMMIT");
+          return [true, { group_id: groupId, owner, members: [owner] }];
+        } catch {
+          try {
+            db.exec("ROLLBACK");
+          } catch {}
+          return [false, `Grup '#${groupId}' sudah ada. Pilih nama grup lain.`];
+        }
+      },
+      getGroup,
+      listUserGroups(username) {
+        return stmtListUserGroups.all(username).map((r) => getGroup(String(r.group_id))).filter(Boolean);
+      },
+      listAllGroupsAdmin() {
+        return stmtListAllGroups.all().map((r) => getGroup(String(r.group_id))).filter(Boolean);
+      },
+      addGroupMember(groupId, username) {
+        stmtInsertMember.run(groupId, username, Date.now() / 1000);
+        return getGroup(groupId);
+      },
+      removeGroupMember(groupId, username) {
+        const g = getGroup(groupId);
+        if (!g) return null;
+        stmtDelMember.run(groupId, username);
+        const rem = stmtGetMembers.all(groupId).map((r) => String(r.username));
+        if (!rem.length) {
+          stmtDelGroup.run(groupId);
+          return { group_id: groupId, owner: "", members: [] };
+        }
+        let newOwner = g.owner;
+        if (newOwner === username) {
+          newOwner = rem[0];
+          stmtUpdateOwner.run(newOwner, groupId);
+        }
+        return { group_id: groupId, owner: newOwner, members: rem };
+      },
+      enqueueOffline({ recipient, sender, envelope, kind = "dm", groupId = null }) {
+        stmtEnqueue.run(recipient, sender, kind, groupId, JSON.stringify(envelope), Date.now() / 1000);
       },
       popOfflineMessages(recipient) {
         const rows = stmtPopRead.all(recipient);
@@ -297,6 +393,8 @@ async function createStorage(dataDir) {
         return rows.map((r) => ({
           from: String(r.sender),
           to: recipient,
+          kind: String(r.kind || "dm"),
+          group_id: r.group_id ? String(r.group_id) : null,
           envelope: JSON.parse(String(r.envelope_json)),
           ts: Number(r.queued_at),
         }));
@@ -304,10 +402,11 @@ async function createStorage(dataDir) {
     };
   } catch (err) {
     const jsonPath = path.join(dataDir, "relay_store.json");
-    let state = { users: {}, invites: {}, offline: [] };
+    let state = { users: {}, invites: {}, groups: {}, offline: [] };
     if (fs.existsSync(jsonPath)) {
       state = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
       state.invites ||= {};
+      state.groups ||= {};
     }
     const flush = () => {
       const tmp = `${jsonPath}.tmp`;
@@ -343,9 +442,6 @@ async function createStorage(dataDir) {
       listInvites() {
         return Object.values(state.invites).sort((a, b) => b.created_at - a.created_at);
       },
-      countUsersAndInvites() {
-        return [Object.keys(state.users).length, Object.keys(state.invites).length];
-      },
       userExists(u) {
         return Object.prototype.hasOwnProperty.call(state.users, u);
       },
@@ -368,31 +464,28 @@ async function createStorage(dataDir) {
         signed_prekey_sig,
         device_hash,
         invite_code,
+        need_invite,
       }) {
-        const inv = state.invites[hashInviteCode(invite_code)];
-        if (!inv || inv.used_by !== null) {
-          return [false, "INVALID_INVITE", "Kode invite tidak valid atau sudah terpakai (1x pakai)."];
+        if (need_invite) {
+          const inv = state.invites[hashInviteCode(invite_code)];
+          if (!inv || inv.used_by !== null) {
+            return [false, "INVALID_INVITE", "Kode invite tidak valid atau sudah terpakai (1x pakai)."];
+          }
         }
         if (Object.values(state.users).some((u) => u.device_hash === device_hash)) {
-          return [
-            false,
-            "DEVICE_ALREADY_REGISTERED",
-            "Device ini sudah pernah mendaftar akun (limit 1 device = 1 akun). Gunakan Login.",
-          ];
+          return [false, "DEVICE_ALREADY_REGISTERED", "Device ini sudah pernah mendaftar akun (limit 1 device = 1 akun)."];
         }
         if (state.users[username]) {
-          return [
-            false,
-            "ALREADY_REGISTERED",
-            `Username '${username}' sudah terdaftar (limit 1x register per akun).`,
-          ];
+          return [false, "ALREADY_REGISTERED", `Username '${username}' sudah terdaftar.`];
         }
         if (Object.values(state.users).some((u) => u.identity_pub === identity_pub)) {
           return [false, "ALREADY_REGISTERED", "Identity key sudah terikat pada akun lain."];
         }
         const now = Date.now() / 1000;
-        inv.used_by = username;
-        inv.used_at = now;
+        if (need_invite) {
+          state.invites[hashInviteCode(invite_code)].used_by = username;
+          state.invites[hashInviteCode(invite_code)].used_at = now;
+        }
         state.users[username] = {
           username,
           identity_pub,
@@ -404,8 +497,43 @@ async function createStorage(dataDir) {
         flush();
         return [true, "OK", "OK"];
       },
-      enqueueOffline({ recipient, sender, envelope }) {
-        state.offline.push({ recipient, sender, envelope, queued_at: Date.now() / 1000 });
+      createGroup(groupId, owner) {
+        if (state.groups[groupId]) return [false, `Grup '#${groupId}' sudah ada.`];
+        state.groups[groupId] = { group_id: groupId, owner, members: [owner] };
+        flush();
+        return [true, state.groups[groupId]];
+      },
+      getGroup(gid) {
+        return state.groups[gid] || null;
+      },
+      listUserGroups(username) {
+        return Object.values(state.groups).filter((g) => g.members.includes(username));
+      },
+      listAllGroupsAdmin() {
+        return Object.values(state.groups);
+      },
+      addGroupMember(gid, username) {
+        const g = state.groups[gid];
+        if (!g) return null;
+        if (!g.members.includes(username)) g.members.push(username);
+        flush();
+        return g;
+      },
+      removeGroupMember(gid, username) {
+        const g = state.groups[gid];
+        if (!g) return null;
+        g.members = g.members.filter((m) => m !== username);
+        if (!g.members.length) {
+          delete state.groups[gid];
+          flush();
+          return { group_id: gid, owner: "", members: [] };
+        }
+        if (g.owner === username) g.owner = g.members[0];
+        flush();
+        return g;
+      },
+      enqueueOffline({ recipient, sender, envelope, kind = "dm", groupId = null }) {
+        state.offline.push({ recipient, sender, kind, group_id: groupId, envelope, queued_at: Date.now() / 1000 });
         flush();
       },
       popOfflineMessages(recipient) {
@@ -416,6 +544,8 @@ async function createStorage(dataDir) {
             matched.push({
               from: item.sender,
               to: recipient,
+              kind: item.kind || "dm",
+              group_id: item.group_id || null,
               envelope: item.envelope,
               ts: item.queued_at,
             });
@@ -447,21 +577,9 @@ function ensureTlsCert(dataDir) {
     execFileSync(
       "openssl",
       [
-        "req",
-        "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-keyout",
-        keyPath,
-        "-out",
-        certPath,
-        "-days",
-        "365",
-        "-nodes",
-        "-subj",
-        "/O=CipherChat Zero-Knowledge Relay/CN=cipherchat.local",
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-keyout", keyPath, "-out", certPath, "-days", "365", "-nodes",
+        "-subj", "/O=CipherChat Zero-Knowledge Relay/CN=cipherchat.local",
       ],
       { stdio: "pipe" }
     );
@@ -475,12 +593,30 @@ function ensureTlsCert(dataDir) {
 }
 
 // ---------------------------------------------------------------------------
-// Main TLS 1.3 Relay Server + Pterodactyl Admin Console
+// Main TLS 1.3 Relay Server + Admin Console
 // ---------------------------------------------------------------------------
 
 const storage = await createStorage(DATA_DIR);
 const { certPem, keyPem, fpHex } = ensureTlsCert(DATA_DIR);
 const online = new Map();
+const ipRegTimes = new Map();
+
+function checkIpRateLimit(ip) {
+  const clean = String(ip || "").replace(/^::ffff:/, "");
+  if (!clean || clean === "127.0.0.1" || clean === "::1") return true;
+  const now = Date.now();
+  const recent = (ipRegTimes.get(clean) || []).filter((t) => now - t < IP_REG_WINDOW_MS);
+  ipRegTimes.set(clean, recent);
+  return recent.length < IP_REG_MAX_PER_WINDOW;
+}
+
+function recordIpReg(ip) {
+  const clean = String(ip || "").replace(/^::ffff:/, "");
+  if (!clean || clean === "127.0.0.1" || clean === "::1") return;
+  const list = ipRegTimes.get(clean) || [];
+  list.push(Date.now());
+  ipRegTimes.set(clean, list);
+}
 
 function broadcastPresence(username, isOnline) {
   const frame = { type: "presence", username, online: isOnline };
@@ -493,25 +629,33 @@ function broadcastPresence(username, isOnline) {
 function flushOffline(username, socket) {
   const queued = storage.popOfflineMessages(username);
   for (const item of queued) {
-    sendFrame(socket, {
-      type: "deliver_msg",
-      from: item.from,
-      to: item.to,
-      envelope: item.envelope,
-      ts: item.ts,
-      offline: true,
-    });
+    if (item.kind === "group" && item.group_id) {
+      sendFrame(socket, {
+        type: "deliver_group_msg",
+        group_id: item.group_id,
+        from: item.from,
+        envelope: item.envelope,
+        ts: item.ts,
+        offline: true,
+      });
+    } else {
+      sendFrame(socket, {
+        type: "deliver_msg",
+        from: item.from,
+        to: item.to,
+        envelope: item.envelope,
+        ts: item.ts,
+        offline: true,
+      });
+    }
   }
 }
 
 const server = tls.createServer(
-  {
-    cert: certPem,
-    key: keyPem,
-    minVersion: "TLSv1.2",
-  },
+  { cert: certPem, key: keyPem, minVersion: "TLSv1.2" },
   (socket) => {
-    const peer = `${socket.remoteAddress || "?"}:${socket.remotePort || "?"}`;
+    const peerIp = socket.remoteAddress || "";
+    const peer = `${peerIp || "?"}:${socket.remotePort || "?"}`;
     const tlsVer = socket.getProtocol?.() || "TLS";
     let authedUser = null;
     let pending = null;
@@ -525,26 +669,45 @@ const server = tls.createServer(
       }
       const ftype = String(frame.type || "");
 
-      // ---- 1x Device + Single-Use Invite Register Begin ----
+      // ---- Register (Open 1-Device by default; optional Invite-Only mode) ----
       if (ftype === "register_begin") {
         let username, deviceHash, inviteCode;
         try {
           username = normalizeUsername(frame.username);
           deviceHash = normalizeDeviceHash(frame.device_hash);
-          inviteCode = normalizeInviteCode(frame.invite_code);
+          const rawInv = String(frame.invite_code || "").trim();
+          inviteCode = rawInv ? normalizeInviteCode(rawInv) : "";
         } catch (err) {
           sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
           return;
         }
 
-        if (!storage.isInviteValid(inviteCode)) {
+        if (!checkIpRateLimit(peerIp)) {
           sendFrame(socket, {
             type: "error",
-            code: "INVALID_INVITE",
-            message: "Kode invite tidak valid atau sudah terpakai (1x pakai).",
+            code: "RATE_LIMITED",
+            message: "Terlalu banyak percobaan daftar dari jaringan ini. Coba lagi nanti.",
           });
-          log(`Rejected invalid invite for '${username}' from ${peer}`);
           return;
+        }
+        if (requireInvite) {
+          if (!inviteCode) {
+            sendFrame(socket, {
+              type: "error",
+              code: "INVITE_REQUIRED",
+              message: "Server dalam mode Invite-Only. Masukkan Kode Invite dari admin.",
+            });
+            return;
+          }
+          if (!storage.isInviteValid(inviteCode)) {
+            sendFrame(socket, {
+              type: "error",
+              code: "INVALID_INVITE",
+              message: "Kode invite tidak valid atau sudah terpakai (1x pakai).",
+            });
+            log(`Rejected invalid invite for '${username}' from ${peer}`);
+            return;
+          }
         }
         if (storage.deviceExists(deviceHash)) {
           sendFrame(socket, {
@@ -578,7 +741,6 @@ const server = tls.createServer(
         return;
       }
 
-      // ---- 1x Device + Invite Register Complete ----
       if (ftype === "register_complete") {
         if (!pending || pending.mode !== "register" || Date.now() > pending.expiresAt) {
           pending = null;
@@ -596,7 +758,8 @@ const server = tls.createServer(
         try {
           username = normalizeUsername(frame.username);
           deviceHash = normalizeDeviceHash(frame.device_hash);
-          inviteCode = normalizeInviteCode(frame.invite_code);
+          const rawInv = String(frame.invite_code || "").trim();
+          inviteCode = rawInv ? normalizeInviteCode(rawInv) : "";
           if (
             username !== chal.username ||
             deviceHash !== chal.deviceHash ||
@@ -626,19 +789,11 @@ const server = tls.createServer(
             registerProofPayload(username, chal.nonce, spkPub, deviceHash, inviteCode)
           )
         ) {
-          sendFrame(socket, {
-            type: "error",
-            code: "INVALID_PROOF",
-            message: "Proof-of-possession signature invalid.",
-          });
+          sendFrame(socket, { type: "error", code: "INVALID_PROOF", message: "Proof-of-possession signature invalid." });
           return;
         }
         if (!ed25519Verify(ikPub, spkSig, spkSignPayload(username, spkPub))) {
-          sendFrame(socket, {
-            type: "error",
-            code: "INVALID_SPK_SIG",
-            message: "Signed PreKey signature invalid.",
-          });
+          sendFrame(socket, { type: "error", code: "INVALID_SPK_SIG", message: "Signed PreKey signature invalid." });
           return;
         }
 
@@ -649,6 +804,7 @@ const server = tls.createServer(
           signed_prekey_sig: spkSigB64,
           device_hash: deviceHash,
           invite_code: inviteCode,
+          need_invite: requireInvite,
         });
         if (!ok) {
           sendFrame(socket, { type: "error", code: errCode, message: errMsg });
@@ -656,6 +812,7 @@ const server = tls.createServer(
           return;
         }
 
+        recordIpReg(peerIp);
         authedUser = username;
         online.set(username, socket);
         log(`Registered (1x device locked) '${username}' dev=${deviceHash.slice(0, 12)}... via ${tlsVer}`);
@@ -668,7 +825,7 @@ const server = tls.createServer(
         return;
       }
 
-      // ---- Challenge-Response Login Begin ----
+      // ---- Challenge-Response Login ----
       if (ftype === "auth_begin") {
         let username;
         try {
@@ -678,11 +835,7 @@ const server = tls.createServer(
           return;
         }
         if (!storage.userExists(username)) {
-          sendFrame(socket, {
-            type: "error",
-            code: "USER_NOT_FOUND",
-            message: `Akun '${username}' belum terdaftar.`,
-          });
+          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `Akun '${username}' belum terdaftar.` });
           return;
         }
         const nonce = crypto.randomBytes(32);
@@ -691,15 +844,10 @@ const server = tls.createServer(
         return;
       }
 
-      // ---- Challenge-Response Login Verify ----
       if (ftype === "auth_verify") {
         if (!pending || pending.mode !== "auth" || Date.now() > pending.expiresAt) {
           pending = null;
-          sendFrame(socket, {
-            type: "error",
-            code: "CHALLENGE_EXPIRED",
-            message: "Challenge login tidak valid atau kadaluarsa.",
-          });
+          sendFrame(socket, { type: "error", code: "CHALLENGE_EXPIRED", message: "Challenge login tidak valid atau kadaluarsa." });
           return;
         }
         const chal = pending;
@@ -718,30 +866,17 @@ const server = tls.createServer(
         const userRow = storage.getUser(username);
         if (
           !userRow ||
-          !ed25519Verify(
-            b64d(userRow.identity_pub),
-            sig,
-            authChallengePayload(username, chal.nonce)
-          )
+          !ed25519Verify(b64d(userRow.identity_pub), sig, authChallengePayload(username, chal.nonce))
         ) {
           authFailures += 1;
-          sendFrame(socket, {
-            type: "error",
-            code: "AUTH_FAILED",
-            message: "Signature Ed25519 tidak cocok! Login ditolak.",
-          });
-          log(`Auth FAILED for '${username}' from ${peer} (${authFailures}/${MAX_AUTH_FAILURES})`);
+          sendFrame(socket, { type: "error", code: "AUTH_FAILED", message: "Signature Ed25519 tidak cocok! Login ditolak." });
           if (authFailures >= MAX_AUTH_FAILURES) socket.end();
           return;
         }
 
         const oldSock = online.get(username);
         if (oldSock && oldSock !== socket) {
-          sendFrame(oldSock, {
-            type: "error",
-            code: "SESSION_REPLACED",
-            message: "Sesi digantikan login baru.",
-          });
+          sendFrame(oldSock, { type: "error", code: "SESSION_REPLACED", message: "Sesi digantikan login baru." });
           oldSock.end();
         }
 
@@ -758,16 +893,12 @@ const server = tls.createServer(
         return;
       }
 
-      // ---- Authenticated Commands Only ----
       if (!authedUser) {
-        sendFrame(socket, {
-          type: "error",
-          code: "UNAUTHENTICATED",
-          message: "Silakan login terlebih dahulu.",
-        });
+        sendFrame(socket, { type: "error", code: "UNAUTHENTICATED", message: "Silakan login terlebih dahulu." });
         return;
       }
 
+      // ---- Authenticated DM & Directory ----
       if (ftype === "list_users") {
         const users = storage
           .listUsernames()
@@ -787,11 +918,7 @@ const server = tls.createServer(
         }
         const row = storage.getUser(target);
         if (!row) {
-          sendFrame(socket, {
-            type: "error",
-            code: "USER_NOT_FOUND",
-            message: `User '${target}' tidak ditemukan.`,
-          });
+          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `User '${target}' tidak ditemukan.` });
           return;
         }
         sendFrame(socket, {
@@ -816,39 +943,20 @@ const server = tls.createServer(
         const envelope = frame.envelope;
         const clientMsgId = String(frame.client_msg_id || "");
         if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
-          sendFrame(socket, {
-            type: "error",
-            code: "BAD_PAYLOAD",
-            message: "Envelope must be an object.",
-          });
+          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: "Envelope must be an object." });
           return;
         }
         if (target === authedUser) {
-          sendFrame(socket, {
-            type: "error",
-            code: "INVALID_TARGET",
-            message: "Tidak bisa kirim pesan ke diri sendiri.",
-          });
+          sendFrame(socket, { type: "error", code: "INVALID_TARGET", message: "Tidak bisa kirim pesan ke diri sendiri." });
           return;
         }
         if (!storage.userExists(target)) {
-          sendFrame(socket, {
-            type: "error",
-            code: "USER_NOT_FOUND",
-            message: `Penerima '${target}' tidak terdaftar.`,
-          });
+          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `Penerima '${target}' tidak terdaftar.` });
           return;
         }
 
         const ts = Date.now() / 1000;
-        const deliver = {
-          type: "deliver_msg",
-          from: authedUser,
-          to: target,
-          envelope,
-          ts,
-          offline: false,
-        };
+        const deliver = { type: "deliver_msg", from: authedUser, to: target, envelope, ts, offline: false };
         const targetSock = online.get(target);
         let delivered = false;
         if (targetSock) {
@@ -856,7 +964,7 @@ const server = tls.createServer(
           if (!delivered) online.delete(target);
         }
         if (!delivered) {
-          storage.enqueueOffline({ recipient: target, sender: authedUser, envelope });
+          storage.enqueueOffline({ recipient: target, sender: authedUser, envelope, kind: "dm" });
         }
         sendFrame(socket, {
           type: "send_ack",
@@ -868,16 +976,197 @@ const server = tls.createServer(
         return;
       }
 
+      // ---- Zero-Knowledge E2EE Group Commands ----
+      if (ftype === "group_create") {
+        let gid;
+        try {
+          gid = normalizeGroupId(frame.group_id);
+        } catch (err) {
+          sendFrame(socket, { type: "error", code: "BAD_GROUP", message: err.message });
+          return;
+        }
+        const [ok, res] = storage.createGroup(gid, authedUser);
+        if (!ok) {
+          sendFrame(socket, { type: "error", code: "GROUP_EXISTS", message: String(res) });
+          return;
+        }
+        log(`Created E2EE group '#${gid}' by @${authedUser}`);
+        sendFrame(socket, { type: "group_info", ...res });
+        return;
+      }
+
+      if (ftype === "group_list") {
+        sendFrame(socket, { type: "groups_list", groups: storage.listUserGroups(authedUser) });
+        return;
+      }
+
+      if (ftype === "group_info") {
+        let gid;
+        try {
+          gid = normalizeGroupId(frame.group_id);
+        } catch (err) {
+          sendFrame(socket, { type: "error", code: "BAD_GROUP", message: err.message });
+          return;
+        }
+        const info = storage.getGroup(gid);
+        if (!info || !info.members.includes(authedUser)) {
+          sendFrame(socket, {
+            type: "error",
+            code: "GROUP_NOT_FOUND",
+            message: `Grup '#${gid}' tidak ditemukan atau kamu bukan anggota.`,
+          });
+          return;
+        }
+        sendFrame(socket, { type: "group_info", ...info });
+        return;
+      }
+
+      if (ftype === "group_add_member") {
+        let gid, target;
+        try {
+          gid = normalizeGroupId(frame.group_id);
+          target = normalizeUsername(frame.username);
+        } catch (err) {
+          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          return;
+        }
+        const info = storage.getGroup(gid);
+        if (!info || !info.members.includes(authedUser)) {
+          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: `Kamu bukan anggota grup '#${gid}'.` });
+          return;
+        }
+        if (!storage.userExists(target)) {
+          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `User '@${target}' belum terdaftar.` });
+          return;
+        }
+        const updated = storage.addGroupMember(gid, target);
+        sendFrame(socket, { type: "group_info", ...updated });
+        const ev = {
+          type: "group_event",
+          event: "member_added",
+          group_id: gid,
+          actor: authedUser,
+          target,
+          owner: updated.owner,
+          members: updated.members,
+        };
+        for (const m of updated.members) {
+          if (m === authedUser) continue;
+          const sock = online.get(m);
+          if (sock && !sendFrame(sock, ev)) online.delete(m);
+        }
+        return;
+      }
+
+      if (ftype === "group_remove_member") {
+        let gid, target;
+        try {
+          gid = normalizeGroupId(frame.group_id);
+          target = normalizeUsername(frame.username);
+        } catch (err) {
+          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          return;
+        }
+        const info = storage.getGroup(gid);
+        if (!info || !info.members.includes(authedUser)) {
+          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: `Kamu bukan anggota grup '#${gid}'.` });
+          return;
+        }
+        if (target !== authedUser && authedUser !== info.owner) {
+          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: "Hanya owner grup yang bisa kick anggota lain." });
+          return;
+        }
+        if (!info.members.includes(target)) {
+          sendFrame(socket, { type: "error", code: "USER_NOT_FOUND", message: `@${target} bukan anggota grup '#${gid}'.` });
+          return;
+        }
+        const updated = storage.removeGroupMember(gid, target);
+        sendFrame(socket, {
+          type: "group_removed_ok",
+          group_id: gid,
+          target,
+          owner: updated.owner,
+          members: updated.members,
+        });
+        const ev = {
+          type: "group_event",
+          event: "member_removed",
+          group_id: gid,
+          actor: authedUser,
+          target,
+          owner: updated.owner,
+          members: updated.members,
+        };
+        for (const m of new Set([...updated.members, target])) {
+          if (m === authedUser) continue;
+          const sock = online.get(m);
+          if (sock && !sendFrame(sock, ev)) online.delete(m);
+        }
+        return;
+      }
+
+      if (ftype === "send_group_msg") {
+        let gid;
+        try {
+          gid = normalizeGroupId(frame.group_id);
+        } catch (err) {
+          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: err.message });
+          return;
+        }
+        const envelope = frame.envelope;
+        const clientMsgId = String(frame.client_msg_id || "");
+        if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+          sendFrame(socket, { type: "error", code: "BAD_PAYLOAD", message: "Envelope must be an object." });
+          return;
+        }
+        const info = storage.getGroup(gid);
+        if (!info || !info.members.includes(authedUser)) {
+          sendFrame(socket, { type: "error", code: "FORBIDDEN", message: `Kamu bukan anggota aktif grup '#${gid}'.` });
+          return;
+        }
+        const ts = Date.now() / 1000;
+        const deliver = {
+          type: "deliver_group_msg",
+          group_id: gid,
+          from: authedUser,
+          envelope,
+          ts,
+          offline: false,
+        };
+        let deliveredCount = 0;
+        let queuedCount = 0;
+        for (const m of info.members) {
+          if (m === authedUser) continue;
+          const sock = online.get(m);
+          let sent = false;
+          if (sock) {
+            sent = sendFrame(sock, deliver);
+            if (!sent) online.delete(m);
+            else deliveredCount += 1;
+          }
+          if (!sent) {
+            storage.enqueueOffline({ recipient: m, sender: authedUser, envelope, kind: "group", groupId: gid });
+            queuedCount += 1;
+          }
+        }
+        sendFrame(socket, {
+          type: "send_ack",
+          group_id: gid,
+          client_msg_id: clientMsgId,
+          status: queuedCount === 0 ? "delivered" : "partial_offline",
+          delivered_count: deliveredCount,
+          queued_count: queuedCount,
+          ts,
+        });
+        return;
+      }
+
       if (ftype === "ping") {
         sendFrame(socket, { type: "pong", ts: Date.now() / 1000 });
         return;
       }
 
-      sendFrame(socket, {
-        type: "error",
-        code: "UNKNOWN_TYPE",
-        message: `Unknown frame type: ${ftype}`,
-      });
+      sendFrame(socket, { type: "error", code: "UNKNOWN_TYPE", message: `Unknown frame type: ${ftype}` });
     };
 
     socket.on("data", (chunk) => {
@@ -917,32 +1206,26 @@ const server = tls.createServer(
 
 server.on("tlsClientError", () => {});
 
-// Interactive Admin Console (works directly in Pterodactyl Console input!)
 function startAdminConsole() {
-  const [uCnt, iCnt] = storage.countUsersAndInvites();
-  if (uCnt === 0 && iCnt === 0) {
-    const c1 = storage.createInvite();
-    const c2 = storage.createInvite();
-    log("============================================================");
-    log(`Starter Invite #1 (1x pakai): ${c1}`);
-    log(`Starter Invite #2 (1x pakai): ${c2}`);
-    log("============================================================");
-  }
-  log("Admin Console ready - ketik: invite [n] | invites | users | revoke <CODE> | help");
-
+  log("Admin Console ready - ketik: invite_mode on/off | invite [n] | invites | users | groups | help");
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   rl.on("line", (rawLine) => {
     const parts = rawLine.trim().split(/\s+/).filter(Boolean);
     if (!parts.length) return;
     const cmd = parts[0].toLowerCase();
+    if (cmd === "invite_mode") {
+      if (parts[1] && ["on", "off"].includes(parts[1].toLowerCase())) {
+        requireInvite = parts[1].toLowerCase() === "on";
+        log(`Invite-Only Mode: ${requireInvite ? "ON (wajib kode invite)" : "OFF (open 1-device register)"}`);
+      } else {
+        log(`Usage: invite_mode on|off (sekarang: ${requireInvite ? "ON" : "OFF"})`);
+      }
+      return;
+    }
     if (cmd === "invite") {
       let n = 1;
-      if (parts[1] && /^\d+$/.test(parts[1])) {
-        n = Math.max(1, Math.min(20, Number(parts[1])));
-      }
-      for (let i = 0; i < n; i++) {
-        log(`[INVITE GENERATED] ${storage.createInvite()}  (1x pakai)`);
-      }
+      if (parts[1] && /^\d+$/.test(parts[1])) n = Math.max(1, Math.min(20, Number(parts[1])));
+      for (let i = 0; i < n; i++) log(`[INVITE GENERATED] ${storage.createInvite()}  (1x pakai)`);
       return;
     }
     if (cmd === "invites") {
@@ -950,8 +1233,7 @@ function startAdminConsole() {
       const unused = rows.filter((r) => !r.used_by).length;
       log(`Invites: total=${rows.length}, unused=${unused}, used=${rows.length - unused}`);
       for (const r of rows.slice(0, 20)) {
-        const st = r.used_by ? `USED by @${r.used_by}` : "UNUSED";
-        log(`  ${r.code_hint}  [${st}]`);
+        log(`  ${r.code_hint}  [${r.used_by ? `USED by @${r.used_by}` : "UNUSED"}]`);
       }
       return;
     }
@@ -964,18 +1246,25 @@ function startAdminConsole() {
       }
       return;
     }
+    if (cmd === "groups") {
+      const rows = storage.listAllGroupsAdmin();
+      log(`E2EE Groups (${rows.length}):`);
+      for (const g of rows) {
+        log(`  #${String(g.group_id).padEnd(18)} owner=@${g.owner} members=${g.members.length}`);
+      }
+      return;
+    }
     if (cmd === "revoke" && parts[1]) {
       try {
         const code = normalizeInviteCode(parts[1]);
-        const ok = storage.revokeInvite(code);
-        log(`Revoke ${code}: ${ok ? "OK" : "NOT FOUND / ALREADY USED"}`);
+        log(`Revoke ${code}: ${storage.revokeInvite(code) ? "OK" : "NOT FOUND / ALREADY USED"}`);
       } catch (err) {
         log(err.message);
       }
       return;
     }
     if (cmd === "help") {
-      log("Commands: invite [n] | invites | users | revoke <INV-XXXX-XXXX-XXXX> | help");
+      log("Commands: invite_mode on/off | invite [n] | invites | users | groups | revoke <CODE> | help");
       return;
     }
     log(`Unknown command '${cmd}'. Ketik 'help'.`);
@@ -983,10 +1272,11 @@ function startAdminConsole() {
 }
 
 server.listen(PORT, HOST, () => {
+  const modeStr = requireInvite ? "INVITE-ONLY" : "OPEN (1 Device = 1 Account)";
   log(`Listening on tls://${HOST}:${PORT} (Zero-Knowledge E2EE Relay | Node ${process.version})`);
   log(`TLS SHA-256 Pin : ${formatFingerprint(fpHex)}`);
   log(`Storage Backend : ${storage.backend}`);
-  log("Policy          : 1 Device = 1 Account + Single-Use Invite Code");
+  log(`Register Policy : ${modeStr} | E2EE Groups Enabled`);
   startAdminConsole();
 });
 

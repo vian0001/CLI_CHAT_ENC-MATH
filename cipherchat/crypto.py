@@ -33,7 +33,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.x509.oid import NameOID
 
-from .protocol import build_message_aad
+from .protocol import build_group_aad, build_message_aad
 
 MAX_SKIP = 100
 PAD_BLOCK_SIZE = 64
@@ -121,7 +121,7 @@ def register_proof_payload(
     challenge: bytes,
     spk_pub: bytes,
     device_hash: str,
-    invite_code: str,
+    invite_code: str = "",
 ) -> bytes:
     return (
         b"cipherchat-register-v2:"
@@ -575,6 +575,175 @@ class RatchetSession:
             init_ek_pub=b64d(data["init_ek_pub"]) if data.get("init_ek_pub") else None,
             mk_skipped={k: b64d(v) for k, v in data.get("mk_skipped", {}).items()},
             seen_keys=set(data.get("seen_keys", [])),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Signal-Style Sender Keys (E2EE Group Chat Chain Ratchet)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SenderKeyState:
+    """Symmetric chain ratchet state for one sender inside one E2EE group.
+
+    Each group member holds their own outbound SenderKeyState and distributes
+    (group_id, key_id, chain_key, iteration) to every other group member over
+    pairwise Double Ratchet E2EE sessions. The Relay Server NEVER sees any key.
+    """
+
+    group_id: str
+    sender: str
+    sender_ik_pub: bytes
+    key_id: str
+    chain_key: bytes
+    iteration: int = 0
+    mk_skipped: dict[str, bytes] = field(default_factory=dict)  # str(iter) -> mk
+    seen_iters: set[int] = field(default_factory=set)
+
+    @classmethod
+    def create_fresh(
+        cls,
+        *,
+        group_id: str,
+        sender: str,
+        sender_ik_pub: bytes,
+    ) -> "SenderKeyState":
+        return cls(
+            group_id=group_id,
+            sender=sender,
+            sender_ik_pub=sender_ik_pub,
+            key_id=secrets.token_hex(8),
+            chain_key=secrets.token_bytes(32),
+            iteration=0,
+        )
+
+    def export_distribution(self) -> dict[str, Any]:
+        """Serializable Sender Key Distribution payload sent inside pairwise Double Ratchet."""
+        return {
+            "group_id": self.group_id,
+            "key_id": self.key_id,
+            "chain_key": b64e(self.chain_key),
+            "iteration": self.iteration,
+        }
+
+    @classmethod
+    def from_distribution(
+        cls,
+        *,
+        sender: str,
+        sender_ik_pub: bytes,
+        payload: dict[str, Any],
+    ) -> "SenderKeyState":
+        return cls(
+            group_id=str(payload["group_id"]),
+            sender=sender,
+            sender_ik_pub=sender_ik_pub,
+            key_id=str(payload["key_id"]),
+            chain_key=b64d(str(payload["chain_key"])),
+            iteration=int(payload["iteration"]),
+        )
+
+    def encrypt(self, plaintext: bytes) -> dict[str, Any]:
+        """Advance sender chain key once and return an AEAD group envelope."""
+        it = self.iteration
+        self.chain_key, mk = kdf_ck(self.chain_key)
+        self.iteration += 1
+
+        aad = build_group_aad(
+            group_id=self.group_id,
+            sender=self.sender,
+            key_id=self.key_id,
+            iteration=it,
+            ik_from_b64=b64e(self.sender_ik_pub),
+        )
+        ct = aead_encrypt(mk, plaintext, aad)
+        del mk
+        return {
+            "group": self.group_id,
+            "kid": self.key_id,
+            "iter": it,
+            "ct": b64e(ct),
+        }
+
+    def decrypt(self, envelope: dict[str, Any], *, sender: str, group_id: str) -> bytes:
+        """Verify AAD + anti-replay + Poly1305 MAC, ratchet sender chain, and decrypt."""
+        if str(envelope.get("group")) != self.group_id or group_id != self.group_id:
+            raise CryptoError("Group ID mismatch.")
+        if sender != self.sender:
+            raise CryptoError("Group sender mismatch.")
+        kid = str(envelope.get("kid", ""))
+        if kid != self.key_id:
+            raise CryptoError("Sender key ID mismatch.")
+        it = int(envelope["iter"])
+        ct = b64d(str(envelope["ct"]))
+
+        if it in self.seen_iters:
+            raise CryptoError(f"Replay attack detected in group #{self.group_id} (iter={it}).")
+
+        aad = build_group_aad(
+            group_id=self.group_id,
+            sender=self.sender,
+            key_id=self.key_id,
+            iteration=it,
+            ik_from_b64=b64e(self.sender_ik_pub),
+        )
+
+        it_key = str(it)
+        if it_key in self.mk_skipped:
+            mk = self.mk_skipped[it_key]
+            pt = aead_decrypt(mk, ct, aad)
+            del self.mk_skipped[it_key]
+            self.seen_iters.add(it)
+            return pt
+
+        if it < self.iteration:
+            raise CryptoError(f"Stale/replayed group counter (iter={it} < {self.iteration}).")
+        if it - self.iteration > MAX_SKIP:
+            raise CryptoError("Too many skipped group messages (possible DoS).")
+
+        snap = self.to_dict()
+        try:
+            while self.iteration < it:
+                self.chain_key, skipped_mk = kdf_ck(self.chain_key)
+                self.mk_skipped[str(self.iteration)] = skipped_mk
+                self.iteration += 1
+            self.chain_key, mk = kdf_ck(self.chain_key)
+            self.iteration += 1
+            pt = aead_decrypt(mk, ct, aad)
+            del mk
+            self.seen_iters.add(it)
+            if len(self.seen_iters) > 2000:
+                cutoff = self.iteration - 1000
+                self.seen_iters = {x for x in self.seen_iters if x >= cutoff}
+            return pt
+        except Exception:
+            restored = SenderKeyState.from_dict(snap)
+            self.__dict__.update(restored.__dict__)
+            raise
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "group_id": self.group_id,
+            "sender": self.sender,
+            "sender_ik_pub": b64e(self.sender_ik_pub),
+            "key_id": self.key_id,
+            "chain_key": b64e(self.chain_key),
+            "iteration": self.iteration,
+            "mk_skipped": {k: b64e(v) for k, v in self.mk_skipped.items()},
+            "seen_iters": sorted(self.seen_iters),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SenderKeyState":
+        return cls(
+            group_id=data["group_id"],
+            sender=data["sender"],
+            sender_ik_pub=b64d(data["sender_ik_pub"]),
+            key_id=data["key_id"],
+            chain_key=b64d(data["chain_key"]),
+            iteration=int(data["iteration"]),
+            mk_skipped={k: b64d(v) for k, v in data.get("mk_skipped", {}).items()},
+            seen_iters=set(int(x) for x in data.get("seen_iters", [])),
         )
 
 

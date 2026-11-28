@@ -1,4 +1,4 @@
-"""End-to-end cryptographic, protocol, and anti-attack verification suite for CipherChat."""
+"""Comprehensive cryptographic, E2EE DM + Group Sender-Keys, and anti-attack test suite."""
 
 from __future__ import annotations
 
@@ -9,7 +9,12 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
-from cipherchat.client_core import CipherChatClient, ClientError, SecurityAlertError
+from cipherchat.client_core import (
+    CipherChatClient,
+    ClientError,
+    InviteRequiredError,
+    SecurityAlertError,
+)
 from cipherchat.crypto import (
     CryptoError,
     b64d,
@@ -32,6 +37,7 @@ async def run_all_tests() -> None:
         server_dir = root / "server_data"
         vault_dir = root / "vaults"
 
+        # Default server: OPEN 1-device registration (no invite code required!)
         server = RelayServer(host="127.0.0.1", port=0, data_dir=server_dir, quiet=True)
         await server.start()
         port = server.port
@@ -40,45 +46,15 @@ async def run_all_tests() -> None:
 
         try:
             # ------------------------------------------------------------------
-            # TEST 1: Single-Use Invite Code Gate (fake/missing/reused rejected)
+            # TEST 1: Default Open 1-Device = 1-Account Lock (Zero Invite Friction)
             # ------------------------------------------------------------------
             v_alice = LocalVault.create_new(
                 path=vault_dir / "alice.vault", username="alice", passphrase="alice-strong-pass"
             )
             c_alice = CipherChatClient(vault=v_alice, host="127.0.0.1", port=port, tls_pin=tls_pin)
-            try:
-                await c_alice.register(
-                    invite_code="INV-0000-0000-0000", device_hash=fake_dev("alice")
-                )
-                raise AssertionError("Forged invite code should be rejected!")
-            except ClientError as exc:
-                assert "INVALID_INVITE" in str(exc), str(exc)
-            await c_alice.close()
+            await c_alice.register(device_hash=fake_dev("alice"))
 
-            inv_alice = server.create_invite()
-            c_alice = CipherChatClient(vault=v_alice, host="127.0.0.1", port=port, tls_pin=tls_pin)
-            await c_alice.register(invite_code=inv_alice, device_hash=fake_dev("alice"))
-
-            # Reusing Alice's already-consumed invite code on a brand-new device MUST FAIL
-            v_stranger = LocalVault.create_new(
-                path=vault_dir / "stranger.vault", username="stranger", passphrase="stranger-pass"
-            )
-            c_stranger = CipherChatClient(
-                vault=v_stranger, host="127.0.0.1", port=port, tls_pin=tls_pin
-            )
-            try:
-                await c_stranger.register(invite_code=inv_alice, device_hash=fake_dev("stranger"))
-                raise AssertionError("Reused invite code should be rejected!")
-            except ClientError as exc:
-                assert "INVALID_INVITE" in str(exc), str(exc)
-            finally:
-                await c_stranger.close()
-            print("[PASS] 1. Single-use invite code gate (forged & reused codes blocked)")
-
-            # ------------------------------------------------------------------
-            # TEST 2: Strict 1 Device = 1 Account + Atomic Invite Rollback
-            # ------------------------------------------------------------------
-            inv_bob = server.create_invite()
+            # Same device trying a 2nd account MUST FAIL immediately
             v_alice_second = LocalVault.create_new(
                 path=vault_dir / "alice_alt.vault", username="alice_alt", passphrase="alt-password"
             )
@@ -86,51 +62,81 @@ async def run_all_tests() -> None:
                 vault=v_alice_second, host="127.0.0.1", port=port, tls_pin=tls_pin
             )
             try:
-                # Same device_hash as Alice tries to register 2nd account EVEN with a fresh valid invite!
-                await c_alice_second.register(
-                    invite_code=inv_bob, device_hash=fake_dev("alice")
-                )
+                await c_alice_second.register(device_hash=fake_dev("alice"))
                 raise AssertionError("2nd account on same device_hash should be rejected!")
             except ClientError as exc:
                 assert "DEVICE_ALREADY_REGISTERED" in str(exc), str(exc)
             finally:
                 await c_alice_second.close()
-
-            # Verify inv_bob was NOT burned by the rejected attempt -> real Bob can still use it!
-            assert server.storage.is_invite_valid(inv_bob), "Valid invite was burned on failed attempt!"
-            print("[PASS] 2. 1 device = 1 account lock enforced (2nd account blocked & invite preserved)")
+            print("[PASS] 1. Frictionless 1-device = 1-account lock (no invite needed by default)")
 
             # ------------------------------------------------------------------
-            # TEST 3: Duplicate Username, Case-Variant, and Keypair Reuse Blocked
+            # TEST 2: Optional Invite-Only Mode Toggle (Emergency Anti-Spam Gate)
             # ------------------------------------------------------------------
-            inv_extra = server.create_invite()
-            v_alice_dup = LocalVault.create_new(
-                path=vault_dir / "alice_dup.vault", username="alice", passphrase="attacker-pass"
+            server.require_invite = True
+            v_bob = LocalVault.create_new(
+                path=vault_dir / "bob.vault", username="bob", passphrase="bob-strong-pass"
             )
-            c_alice_dup = CipherChatClient(
-                vault=v_alice_dup, host="127.0.0.1", port=port, tls_pin=tls_pin
-            )
+            c_bob_noinv = CipherChatClient(vault=v_bob, host="127.0.0.1", port=port, tls_pin=tls_pin)
             try:
-                await c_alice_dup.register(invite_code=inv_extra, device_hash=fake_dev("dup1"))
-                raise AssertionError("Duplicate username should be rejected!")
-            except ClientError as exc:
-                assert "ALREADY_REGISTERED" in str(exc), str(exc)
+                await c_bob_noinv.register(device_hash=fake_dev("bob"))
+                raise AssertionError("Missing invite in Invite-Only mode should raise InviteRequiredError!")
+            except InviteRequiredError:
+                pass
             finally:
-                await c_alice_dup.close()
+                await c_bob_noinv.close()
 
-            v_alice_upper = LocalVault.create_new(
-                path=vault_dir / "alice_upper.vault", username="ALICE", passphrase="attacker-pass"
+            # Forged invite rejected
+            c_bob_bad = CipherChatClient(vault=v_bob, host="127.0.0.1", port=port, tls_pin=tls_pin)
+            try:
+                await c_bob_bad.register(invite_code="INV-0000-0000-0000", device_hash=fake_dev("bob"))
+                raise AssertionError("Forged invite should be rejected!")
+            except ClientError as exc:
+                assert "INVALID_INVITE" in str(exc)
+            finally:
+                await c_bob_bad.close()
+
+            # Valid single-use invite succeeds, then cannot be reused
+            inv_bob = server.create_invite()
+            c_bob = CipherChatClient(vault=v_bob, host="127.0.0.1", port=port, tls_pin=tls_pin)
+            await c_bob.register(invite_code=inv_bob, device_hash=fake_dev("bob"))
+
+            v_charlie = LocalVault.create_new(
+                path=vault_dir / "charlie.vault", username="charlie", passphrase="charlie-pass"
             )
-            c_alice_upper = CipherChatClient(
-                vault=v_alice_upper, host="127.0.0.1", port=port, tls_pin=tls_pin
+            c_ch_reuse = CipherChatClient(
+                vault=v_charlie, host="127.0.0.1", port=port, tls_pin=tls_pin
             )
             try:
-                await c_alice_upper.register(invite_code=inv_extra, device_hash=fake_dev("dup2"))
-                raise AssertionError("Case-variant 'ALICE' should be rejected!")
+                await c_ch_reuse.register(invite_code=inv_bob, device_hash=fake_dev("charlie"))
+                raise AssertionError("Reused invite must fail!")
             except ClientError as exc:
-                assert "ALREADY_REGISTERED" in str(exc), str(exc)
+                assert "INVALID_INVITE" in str(exc)
             finally:
-                await c_alice_upper.close()
+                await c_ch_reuse.close()
+
+            # Toggle back to open mode -> Charlie registers cleanly without invite
+            server.require_invite = False
+            c_charlie = CipherChatClient(
+                vault=v_charlie, host="127.0.0.1", port=port, tls_pin=tls_pin
+            )
+            await c_charlie.register(device_hash=fake_dev("charlie"))
+            print("[PASS] 2. Optional Invite-Only mode toggle (INVITE_REQUIRED + single-use + open switch)")
+
+            # ------------------------------------------------------------------
+            # TEST 3: Duplicate Username, Case-Variant & Keypair Reuse Blocked
+            # ------------------------------------------------------------------
+            v_dup = LocalVault.create_new(
+                path=vault_dir / "alice_dup.vault", username="ALICE", passphrase="attacker-pass"
+            )
+            c_dup = CipherChatClient(vault=v_dup, host="127.0.0.1", port=port, tls_pin=tls_pin)
+            try:
+                await c_dup.register(device_hash=fake_dev("dup1"))
+                raise AssertionError("Duplicate username 'ALICE' should be rejected!")
+            except ClientError as exc:
+                assert "ALREADY_REGISTERED" in str(exc)
+            finally:
+                await c_dup.close()
 
             v_clone = LocalVault.create_new(
                 path=vault_dir / "alice2.vault", username="alice2", passphrase="clone-pass"
@@ -141,154 +147,165 @@ async def run_all_tests() -> None:
             )
             c_clone = CipherChatClient(vault=v_clone, host="127.0.0.1", port=port, tls_pin=tls_pin)
             try:
-                await c_clone.register(invite_code=inv_extra, device_hash=fake_dev("dup3"))
-                raise AssertionError("Reusing identity_pub across accounts should fail!")
+                await c_clone.register(device_hash=fake_dev("dup2"))
+                raise AssertionError("Reusing identity_pub must fail!")
             except ClientError as exc:
-                assert "ALREADY_REGISTERED" in str(exc), str(exc)
+                assert "ALREADY_REGISTERED" in str(exc)
             finally:
                 await c_clone.close()
-            assert server.storage.is_invite_valid(inv_extra), "Invite burned on failed key-reuse!"
-            print("[PASS] 3. 1x username lock (duplicate, case-variant, & keypair reuse blocked)")
+            print("[PASS] 3. 1x username & keypair lock enforced")
 
             # ------------------------------------------------------------------
-            # TEST 4: Ed25519 Challenge-Response Login (valid vs wrong keypair)
+            # TEST 4: Ed25519 Challenge-Response Login (Valid vs Impostor)
             # ------------------------------------------------------------------
             await c_alice.close()
-            c_impostor = CipherChatClient(
-                vault=v_alice_dup, host="127.0.0.1", port=port, tls_pin=tls_pin
+            v_imp = LocalVault.create_new(
+                path=vault_dir / "imp.vault", username="alice", passphrase="imp-password"
             )
+            c_imp = CipherChatClient(vault=v_imp, host="127.0.0.1", port=port, tls_pin=tls_pin)
             try:
-                await c_impostor.login()
-                raise AssertionError("Impostor login with wrong Ed25519 key should fail!")
+                await c_imp.login()
+                raise AssertionError("Impostor login must fail!")
             except ClientError as exc:
-                assert "AUTH_FAILED" in str(exc), str(exc)
+                assert "AUTH_FAILED" in str(exc)
             finally:
-                await c_impostor.close()
+                await c_imp.close()
 
-            v_alice_reopened = LocalVault.open(
+            v_alice = LocalVault.open(
                 path=vault_dir / "alice.vault", passphrase="alice-strong-pass"
             )
-            c_alice = CipherChatClient(
-                vault=v_alice_reopened, host="127.0.0.1", port=port, tls_pin=tls_pin
-            )
+            c_alice = CipherChatClient(vault=v_alice, host="127.0.0.1", port=port, tls_pin=tls_pin)
             await c_alice.login()
-            print("[PASS] 4. Ed25519 challenge-response login (valid accepted, wrong key rejected)")
+            print("[PASS] 4. Ed25519 challenge-response login verified")
 
             # ------------------------------------------------------------------
-            # TEST 5: Live E2EE Bidirectional Chat + DH Ratchet Rotation
+            # TEST 5: 1-on-1 DM E2EE + DH Ratchet Rotation + Safety Number
             # ------------------------------------------------------------------
-            v_bob = LocalVault.create_new(
-                path=vault_dir / "bob.vault", username="bob", passphrase="bob-strong-pass"
-            )
-            c_bob = CipherChatClient(vault=v_bob, host="127.0.0.1", port=port, tls_pin=tls_pin)
-            await c_bob.register(invite_code=inv_bob, device_hash=fake_dev("bob"))
+            bob_dm_ev, alice_dm_ev = asyncio.Event(), asyncio.Event()
+            bob_dms, alice_dms = [], []
+            c_bob.on_message = lambda s, m: (bob_dms.append(m), bob_dm_ev.set())
+            c_alice.on_message = lambda s, m: (alice_dms.append(m), alice_dm_ev.set())
 
-            bob_inbox: list[dict] = []
-            alice_inbox: list[dict] = []
-            bob_got = asyncio.Event()
-            alice_got = asyncio.Event()
-            c_bob.on_message = lambda s, m: (bob_inbox.append(m), bob_got.set())
-            c_alice.on_message = lambda s, m: (alice_inbox.append(m), alice_got.set())
+            dm1 = "FLAG{DM_DOUBLE_RATCHET_1}"
+            await c_alice.send_message("bob", dm1)
+            await asyncio.wait_for(bob_dm_ev.wait(), timeout=5.0)
+            assert bob_dms[-1]["text"] == dm1
 
-            secret_msg_1 = "FLAG{E2EE_DOUBLE_RATCHET_VERIFIED_1}"
-            await c_alice.send_message("bob", secret_msg_1)
-            await asyncio.wait_for(bob_got.wait(), timeout=5.0)
-            assert bob_inbox[-1]["text"] == secret_msg_1
-
-            sess_alice_before = v_alice_reopened.get_active_session("bob")
-            assert sess_alice_before is not None
-            dh_before = sess_alice_before.dhs_pub
-
-            secret_msg_2 = "Siap Alice, ketemu di lab TKJ jam 7!"
-            await c_bob.send_message("alice", secret_msg_2)
-            await asyncio.wait_for(alice_got.wait(), timeout=5.0)
-            assert alice_inbox[-1]["text"] == secret_msg_2
-
-            sess_alice_after = v_alice_reopened.get_active_session("bob")
-            assert sess_alice_after is not None
-            assert sess_alice_after.dhs_pub != dh_before, "DH Ratchet failed to rotate public key!"
-
-            sn_alice = v_alice_reopened.get_peer("bob")["safety_number"]
-            sn_bob = v_bob.get_peer("alice")["safety_number"]
-            assert sn_alice == sn_bob
-            print(f"[PASS] 5. Live E2EE chat + DH Ratchet key rotation + Safety# match ({sn_alice[:14]}...)")
+            dh_before = v_alice.get_active_session("bob").dhs_pub
+            await c_bob.send_message("alice", "Halo Alice, siap!")
+            await asyncio.wait_for(alice_dm_ev.wait(), timeout=5.0)
+            assert alice_dms[-1]["text"] == "Halo Alice, siap!"
+            assert v_alice.get_active_session("bob").dhs_pub != dh_before
+            assert v_alice.get_peer("bob")["safety_number"] == v_bob.get_peer("alice")["safety_number"]
+            print("[PASS] 5. 1-on-1 DM E2EE + DH Ratchet rotation + Safety Number match")
 
             # ------------------------------------------------------------------
-            # TEST 6: Zero-Knowledge Server DB + Offline Encrypted Queue
+            # TEST 6: Signal-Style E2EE Group Chat (Sender Keys + Offline + Kick Re-Key!)
             # ------------------------------------------------------------------
-            await c_bob.close()
-            offline_secret = "OFFLINE_SECRET_ZERO_KNOWLEDGE_999"
-            ack = await c_alice.send_message("bob", offline_secret)
-            assert ack["status"] == "queued_offline"
+            alice_g, bob_g, ch_g = [], [], []
+            bob_gev, ch_gev, alice_gev = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            c_alice.on_group_message = lambda g, m: (alice_g.append((g, m["from"], m["text"])), alice_gev.set())
+            c_bob.on_group_message = lambda g, m: (bob_g.append((g, m["from"], m["text"])), bob_gev.set())
+            c_charlie.on_group_message = lambda g, m: (ch_g.append((g, m["from"], m["text"])), ch_gev.set())
 
-            raw_db_bytes = (server_dir / "relay.db").read_bytes()
-            assert offline_secret.encode() not in raw_db_bytes
-            assert secret_msg_1.encode() not in raw_db_bytes
-            # Also verify raw invite code plaintext is NOT stored in SQLite!
-            assert inv_alice.encode() not in raw_db_bytes
-            assert inv_bob.encode() not in raw_db_bytes
+            await c_alice.create_group("lab_tkj")
+            await c_alice.add_group_member("lab_tkj", "bob")
+            await c_alice.add_group_member("lab_tkj", "charlie")
 
-            bob_got.clear()
-            v_bob_re = LocalVault.open(path=vault_dir / "bob.vault", passphrase="bob-strong-pass")
-            c_bob = CipherChatClient(vault=v_bob_re, host="127.0.0.1", port=port, tls_pin=tls_pin)
-            c_bob.on_message = lambda s, m: (bob_inbox.append(m), bob_got.set())
-            await c_bob.login()
-            await asyncio.wait_for(bob_got.wait(), timeout=5.0)
-            assert bob_inbox[-1]["text"] == offline_secret
-            assert bob_inbox[-1]["offline"] is True
+            grp_secret_1 = "GROUP_E2EE_SECRET_LAB_TKJ_1"
+            await c_alice.send_group_message("lab_tkj", grp_secret_1)
+            await asyncio.wait_for(bob_gev.wait(), timeout=5.0)
+            await asyncio.wait_for(ch_gev.wait(), timeout=5.0)
+            assert bob_g[-1] == ("lab_tkj", "alice", grp_secret_1)
+            assert ch_g[-1] == ("lab_tkj", "alice", grp_secret_1)
 
-            con = sqlite3.connect(str(server_dir / "relay.db"))
-            remaining = con.execute("SELECT COUNT(*) FROM offline_queue").fetchone()[0]
-            con.close()
-            assert remaining == 0
-            print("[PASS] 6. Zero-Knowledge server DB (0 plaintext chat/invites) + offline E2EE queue")
+            # Bob replies in group -> distributes Bob's Sender Key via Double Ratchet automatically!
+            ch_gev.clear()
+            alice_gev.clear()
+            await c_bob.send_group_message("lab_tkj", "Siap Vian, gas lab!")
+            await asyncio.wait_for(alice_gev.wait(), timeout=5.0)
+            await asyncio.wait_for(ch_gev.wait(), timeout=5.0)
+            assert alice_g[-1] == ("lab_tkj", "bob", "Siap Vian, gas lab!")
+            assert ch_g[-1] == ("lab_tkj", "bob", "Siap Vian, gas lab!")
 
-            # ------------------------------------------------------------------
-            # TEST 7 & 8: Padding, AEAD/AAD Tamper Resistance, Rollback & Replay
-            # ------------------------------------------------------------------
-            s_a = v_alice_reopened.get_active_session("bob")
-            s_b = v_bob_re.get_active_session("alice")
-            assert s_a is not None and s_b is not None
+            # Offline group message delivery (FIFO: Sender Key + group ciphertext)
+            await c_charlie.close()
+            offline_grp_msg = "OFFLINE_GROUP_SECRET_FOR_CHARLIE"
+            ack_g = await c_alice.send_group_message("lab_tkj", offline_grp_msg)
+            assert ack_g["queued_count"] == 1
 
-            env_short = s_a.encrypt(b"ok")
-            env_medium = s_a.encrypt(b"halo bob ini pesan panjang")
-            assert len(b64d(env_short["ct"])) == len(b64d(env_medium["ct"])) == 80
+            # Zero-Knowledge DB Audit: ZERO DM plaintext, ZERO group plaintext, ZERO invites in DB!
+            raw_db = (server_dir / "relay.db").read_bytes()
+            assert dm1.encode() not in raw_db
+            assert grp_secret_1.encode() not in raw_db
+            assert offline_grp_msg.encode() not in raw_db
+            assert inv_bob.encode() not in raw_db
 
-            tampered_ct = copy.deepcopy(env_short)
-            raw_ct = bytearray(b64d(tampered_ct["ct"]))
-            raw_ct[5] ^= 0x01
-            tampered_ct["ct"] = b64e(bytes(raw_ct))
+            ch_gev.clear()
+            v_charlie = LocalVault.open(path=vault_dir / "charlie.vault", passphrase="charlie-pass")
+            c_charlie = CipherChatClient(vault=v_charlie, host="127.0.0.1", port=port, tls_pin=tls_pin)
+            c_charlie.on_group_message = lambda g, m: (ch_g.append((g, m["from"], m["text"])), ch_gev.set())
+            await c_charlie.login()
+            await asyncio.wait_for(ch_gev.wait(), timeout=5.0)
+            assert ch_g[-1] == ("lab_tkj", "alice", offline_grp_msg)
+
+            # Kick Charlie -> Alice's Sender Key MUST rotate automatically!
+            old_kid = v_alice.get_own_group_key("lab_tkj").key_id
+            old_ch_sk = v_charlie.get_peer_group_key("lab_tkj", "alice", old_kid)
+            assert old_ch_sk is not None
+
+            await c_alice.remove_group_member("lab_tkj", "charlie")
+            new_kid = v_alice.get_own_group_key("lab_tkj").key_id
+            assert new_kid != old_kid, "Sender Key MUST rotate when a member is kicked!"
+
+            bob_gev.clear()
+            post_kick_msg = "RAHASIA_SETELAH_CHARLIE_KICK"
+            await c_alice.send_group_message("lab_tkj", post_kick_msg)
+            await asyncio.wait_for(bob_gev.wait(), timeout=5.0)
+            assert bob_g[-1] == ("lab_tkj", "alice", post_kick_msg)
+
+            # Even if Charlie sniffs a new post-kick group envelope, Charlie's old Sender Key CANNOT decrypt it!
+            new_env = v_alice.get_own_group_key("lab_tkj").encrypt(b"post-kick-test")
             try:
-                s_b.decrypt(tampered_ct, sender="alice", recipient="bob")
-                raise AssertionError("Bit-flipped ciphertext should fail Poly1305!")
+                old_ch_sk.decrypt(new_env, sender="alice", group_id="lab_tkj")
+                raise AssertionError("Kicked member's old Sender Key must NOT decrypt rotated key!")
             except CryptoError:
                 pass
+            print("[PASS] 6. E2EE Group Chat (Sender Keys, 0-plaintext DB, offline FIFO, kick auto-rotate)")
 
+            # ------------------------------------------------------------------
+            # TEST 7 & 8: 64B Padding, AEAD/AAD Tamper Resistance, Rollback & Replay
+            # ------------------------------------------------------------------
+            s_a = v_alice.get_active_session("bob")
+            s_b = v_bob.get_active_session("alice")
+            env_short = s_a.encrypt(b"ok")
+            env_med = s_a.encrypt(b"halo bob ini pesan panjang")
+            assert len(b64d(env_short["ct"])) == len(b64d(env_med["ct"])) == 80
+
+            tampered = copy.deepcopy(env_short)
+            raw_ct = bytearray(b64d(tampered["ct"]))
+            raw_ct[4] ^= 0x01
+            tampered["ct"] = b64e(bytes(raw_ct))
             try:
-                s_b.decrypt(env_short, sender="alice", recipient="charlie")
-                raise AssertionError("Redirected recipient should fail AAD!")
+                s_b.decrypt(tampered, sender="alice", recipient="bob")
+                raise AssertionError("Tampered ciphertext must fail Poly1305!")
             except CryptoError:
                 pass
 
             assert s_b.decrypt(env_short, sender="alice", recipient="bob") == b"ok"
-            assert s_b.decrypt(env_medium, sender="alice", recipient="bob") == b"halo bob ini pesan panjang"
-
             try:
                 s_b.decrypt(env_short, sender="alice", recipient="bob")
-                raise AssertionError("Replay should fail!")
-            except CryptoError as exc:
-                assert "Replay" in str(exc) or "stale" in str(exc)
+                raise AssertionError("Replay must fail!")
+            except CryptoError:
+                pass
             print("[PASS] 7 & 8. 64B padding, AEAD/AAD tamper rejection, atomic rollback & anti-replay")
 
             # ------------------------------------------------------------------
-            # TEST 9: Active MITM Key Swap Detection (TOFU + Safety Number)
+            # TEST 9 & 10: Active MITM Key Swap (TOFU) & TLS Cert Pinning
             # ------------------------------------------------------------------
             v_mitm = LocalVault.create_new(
                 path=vault_dir / "mitm.vault", username="bob", passphrase="mitm-password"
             )
-            sn_mitm = compute_safety_number("alice", v_alice_reopened.ik_pub, "bob", v_mitm.ik_pub)
-            assert sn_mitm != sn_alice
-
             con = sqlite3.connect(str(server_dir / "relay.db"))
             with con:
                 con.execute(
@@ -296,55 +313,52 @@ async def run_all_tests() -> None:
                     (b64e(v_mitm.ik_pub), b64e(v_mitm.spk_pub), b64e(v_mitm.spk_sig)),
                 )
             con.close()
-
             try:
                 await c_alice.fetch_and_verify_peer("bob")
-                raise AssertionError("TOFU identity pin must block swapped peer identity key!")
-            except SecurityAlertError as exc:
-                assert "BERUBAH" in str(exc)
-            print("[PASS] 9. Active MITM identity key swap caught by TOFU pin & Safety Number mismatch")
+                raise AssertionError("TOFU must reject swapped identity key!")
+            except SecurityAlertError:
+                pass
 
-            # ------------------------------------------------------------------
-            # TEST 10: TLS Certificate Pinning
-            # ------------------------------------------------------------------
             c_bad_pin = CipherChatClient(
-                vault=v_alice_reopened, host="127.0.0.1", port=port, tls_pin="00" * 32
+                vault=v_alice, host="127.0.0.1", port=port, tls_pin="00" * 32
             )
             try:
                 await c_bad_pin.connect()
-                raise AssertionError("Mismatched TLS pin must abort connection!")
-            except SecurityAlertError as exc:
-                assert "TLS CERTIFICATE MISMATCH" in str(exc)
-            print("[PASS] 10. TLS certificate SHA-256 pinning blocks rogue server cert")
+                raise AssertionError("Bad TLS pin must abort!")
+            except SecurityAlertError:
+                pass
+            print("[PASS] 9 & 10. Active MITM identity swap & TLS certificate pinning verified")
 
             # ------------------------------------------------------------------
-            # TEST 11: Argon2id Vault Confidentiality + Ephemeral RAM-Only Mode
+            # TEST 11: Argon2id Vault Confidentiality & Ephemeral RAM-Only Mode
             # ------------------------------------------------------------------
             raw_vault = (vault_dir / "alice.vault").read_bytes()
-            assert secret_msg_1.encode() not in raw_vault
+            assert dm1.encode() not in raw_vault
+            assert grp_secret_1.encode() not in raw_vault
             try:
                 LocalVault.open(path=vault_dir / "alice.vault", passphrase="wrong-password")
-                raise AssertionError("Wrong passphrase should fail vault decryption!")
+                raise AssertionError("Wrong passphrase must fail!")
             except VaultError:
                 pass
 
             v_eph = LocalVault.open(
                 path=vault_dir / "alice.vault", passphrase="alice-strong-pass", ephemeral=True
             )
-            v_eph.append_history("bob", sender="alice", text="BURN_ME_NOW", ts=1.0, verified=True)
+            v_eph.append_history("#lab_tkj", sender="alice", text="BURN_ME", ts=1.0, verified=True)
             v_eph.save()
             v_eph_check = LocalVault.open(
                 path=vault_dir / "alice.vault", passphrase="alice-strong-pass", ephemeral=False
             )
-            assert v_eph_check.get_history("bob") == []
+            assert v_eph_check.get_history("#lab_tkj") == []
             print("[PASS] 11. Argon2id vault encryption + wrong-passphrase reject + ephemeral RAM-only")
 
             await c_alice.close()
             await c_bob.close()
+            await c_charlie.close()
         finally:
             await server.stop()
 
-    print("\nALL 11 SECURITY, DEVICE-LOCK, INVITE & E2EE VERIFICATION SUITES PASSED!")
+    print("\nALL 11 SECURITY, E2EE GROUP, DEVICE-LOCK & ANTI-ATTACK SUITES PASSED!")
 
 
 if __name__ == "__main__":

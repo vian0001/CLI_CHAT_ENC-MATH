@@ -11,6 +11,7 @@ from typing import Any
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB safety cap against DoS OOM
 USERNAME_RE = re.compile(r"^[a-z0-9_.-]{3,24}$")
+GROUP_ID_RE = re.compile(r"^[a-z0-9_-]{2,24}$")
 DEVICE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 INVITE_CODE_RE = re.compile(r"^INV-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$")
 
@@ -25,6 +26,16 @@ def normalize_username(username: str) -> str:
     if not USERNAME_RE.match(clean):
         raise ProtocolError(
             "Username harus 3-24 karakter (huruf kecil, angka, _, ., -)."
+        )
+    return clean
+
+
+def normalize_group_id(group_id: str) -> str:
+    """Validate and normalize a group name (lowercase, optional leading #, 2-24 chars)."""
+    clean = group_id.strip().lstrip("#").lower()
+    if not GROUP_ID_RE.match(clean):
+        raise ProtocolError(
+            "Nama grup harus 2-24 karakter (huruf kecil, angka, _, -)."
         )
     return clean
 
@@ -86,6 +97,28 @@ def build_message_aad(
             "ik_from": ik_from_b64,
             "ik_to": ik_to_b64,
             "init_ek": init_ek_b64,
+        }
+    )
+
+
+def build_group_aad(
+    *,
+    group_id: str,
+    sender: str,
+    key_id: str,
+    iteration: int,
+    ik_from_b64: str,
+) -> bytes:
+    """Build canonical AEAD AAD for Signal-style Sender-Keys E2EE group frames."""
+    return canonical_json_bytes(
+        {
+            "v": PROTOCOL_VERSION,
+            "kind": "group",
+            "group": group_id,
+            "from": sender,
+            "kid": key_id,
+            "iter": iteration,
+            "ik_from": ik_from_b64,
         }
     )
 

@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 from .crypto import (
     RatchetSession,
+    SenderKeyState,
     b64d,
     b64e,
     ed25519_generate,
@@ -146,7 +147,8 @@ class LocalVault:
             },
             "peers": {},      # peer -> {ik_pub, spk_pub, spk_sig, safety_number, verified}
             "sessions": {},   # peer -> {"active": dict|None, "alt": {sid: dict}}
-            "history": {},    # peer -> [{from, text, ts, verified, offline}]
+            "groups": {},     # group_id -> {owner, members, own_key, peer_keys: {user: {kid: dict}}, distributed_to: [user]}
+            "history": {},    # peer or "#group_id" -> [{from, text, ts, verified, offline}]
             "tls_pins": {},   # "host:port" -> sha256_hex
         }
         vault = cls(path=path, passphrase=passphrase, data=data, ephemeral=ephemeral)
@@ -174,6 +176,7 @@ class LocalVault:
             raise VaultError("Passphrase salah atau file vault telah dimodifikasi!") from exc
 
         data = json.loads(plaintext.decode("utf-8"))
+        data.setdefault("groups", {})
         return cls(path=path, passphrase=passphrase, data=data, ephemeral=ephemeral)
 
     def save(self) -> None:
@@ -296,6 +299,92 @@ class LocalVault:
 
     def wipe_history(self, peer: str) -> None:
         self.data["history"][peer] = []
+        self.save()
+
+    # ---- E2EE Group Storage (Sender Keys) ----
+
+    def get_group(self, group_id: str) -> dict[str, Any] | None:
+        return self.data.setdefault("groups", {}).get(group_id)
+
+    def list_groups(self) -> list[str]:
+        return sorted(self.data.setdefault("groups", {}).keys())
+
+    def upsert_group_meta(self, group_id: str, *, owner: str, members: list[str]) -> dict[str, Any]:
+        groups = self.data.setdefault("groups", {})
+        g = groups.setdefault(
+            group_id,
+            {
+                "owner": owner,
+                "members": sorted(set(members)),
+                "own_key": None,
+                "peer_keys": {},
+                "distributed_to": [],
+            },
+        )
+        g["owner"] = owner
+        g["members"] = sorted(set(members))
+        self.save()
+        return g
+
+    def delete_group(self, group_id: str) -> None:
+        self.data.setdefault("groups", {}).pop(group_id, None)
+        self.data["history"].pop(f"#{group_id}", None)
+        self.save()
+
+    def get_own_group_key(self, group_id: str) -> SenderKeyState | None:
+        g = self.get_group(group_id)
+        if not g or not g.get("own_key"):
+            return None
+        return SenderKeyState.from_dict(g["own_key"])
+
+    def save_own_group_key(
+        self,
+        group_id: str,
+        state: SenderKeyState,
+        *,
+        distributed_to: list[str] | None = None,
+    ) -> None:
+        g = self.data.setdefault("groups", {}).setdefault(
+            group_id,
+            {
+                "owner": self.username,
+                "members": [self.username],
+                "own_key": None,
+                "peer_keys": {},
+                "distributed_to": [],
+            },
+        )
+        g["own_key"] = state.to_dict()
+        if distributed_to is not None:
+            g["distributed_to"] = sorted(set(distributed_to))
+        self.save()
+
+    def get_peer_group_key(self, group_id: str, sender: str, key_id: str) -> SenderKeyState | None:
+        g = self.get_group(group_id)
+        if not g:
+            return None
+        kdict = g.get("peer_keys", {}).get(sender, {}).get(key_id)
+        if not kdict:
+            return None
+        return SenderKeyState.from_dict(kdict)
+
+    def save_peer_group_key(self, group_id: str, sender: str, state: SenderKeyState) -> None:
+        g = self.data.setdefault("groups", {}).setdefault(
+            group_id,
+            {
+                "owner": sender,
+                "members": sorted({self.username, sender}),
+                "own_key": None,
+                "peer_keys": {},
+                "distributed_to": [],
+            },
+        )
+        smap = g.setdefault("peer_keys", {}).setdefault(sender, {})
+        smap[state.key_id] = state.to_dict()
+        # Keep at most 4 recent rotated keys per sender in group
+        if len(smap) > 4:
+            oldest = next(iter(smap))
+            del smap[oldest]
         self.save()
 
     # ---- TLS Server Pinning ----
