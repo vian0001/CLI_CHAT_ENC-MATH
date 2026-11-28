@@ -1,0 +1,267 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 850" width="1200" height="850" role="img" aria-label="Secure CLI Chat End-to-End Encrypted Architecture">
+  <defs>
+    <!-- Background subtle grid -->
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#16202e" stroke-width="0.8"/>
+    </pattern>
+
+    <!-- Gradients -->
+    <linearGradient id="headerGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111c2d"/>
+    </linearGradient>
+    <linearGradient id="aliceGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1e2e"/>
+      <stop offset="100%" stop-color="#0b1420"/>
+    </linearGradient>
+    <linearGradient id="relayGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1f1519"/>
+      <stop offset="100%" stop-color="#141118"/>
+    </linearGradient>
+    <linearGradient id="bobGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d221d"/>
+      <stop offset="100%" stop-color="#0b1615"/>
+    </linearGradient>
+
+    <!-- Arrow markers -->
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <style>
+    .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-weight: 700; fill: #f8fafc; }
+    .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-weight: 400; fill: #94a3b8; }
+    .label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-weight: 600; fill: #e2e8f0; }
+    .body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-weight: 400; fill: #cbd5e1; }
+    .muted { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-weight: 400; fill: #94a3b8; }
+    .mono { font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace; fill: #e2e8f0; }
+    .mono-cyan { font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace; fill: #38bdf8; }
+    .mono-green { font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace; fill: #34d399; }
+    .mono-amber { font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace; fill: #fbbf24; }
+    .mono-red { font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace; fill: #fb7185; }
+    .mono-purple { font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace; fill: #c4b5fd; }
+    .badge-txt { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-weight: 700; font-size: 10.5px; }
+  </style>
+
+  <!-- Base Canvas -->
+  <rect width="1200" height="850" fill="#090e15"/>
+  <rect width="1200" height="850" fill="url(#grid)"/>
+
+  <!-- Top Header Banner -->
+  <rect x="24" y="18" width="1152" height="72" rx="10" fill="url(#headerGrad)" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="44" y="47" font-size="19" class="title">SECURE CLI CHAT — E2EE PROTOCOL ARCHITECTURE</text>
+  <text x="44" y="70" font-size="12" class="subtitle">Signal-Inspired Flow: Ed25519 Identity  •  X25519 ECDHE + Ratchet  •  ChaCha20-Poly1305 AEAD  •  Zero-Knowledge TLS 1.3 Relay</text>
+
+  <!-- Header Badges -->
+  <rect x="838" y="39" width="70" height="26" rx="6" fill="#0c2a3d" stroke="#0284c7" stroke-width="1"/>
+  <text x="873" y="56" text-anchor="middle" class="badge-txt" fill="#38bdf8">E2EE</text>
+
+  <rect x="918" y="39" width="118" height="26" rx="6" fill="#1e1538" stroke="#7c3aed" stroke-width="1"/>
+  <text x="977" y="56" text-anchor="middle" class="badge-txt" fill="#c4b5fd">FORWARD SECRECY</text>
+
+  <rect x="1046" y="39" width="112" height="26" rx="6" fill="#2b141a" stroke="#e11d48" stroke-width="1"/>
+  <text x="1102" y="56" text-anchor="middle" class="badge-txt" fill="#fda4af">ZERO-KNOWLEDGE</text>
+
+  <!-- ==================== COLUMN 1: ALICE (SENDER) ==================== -->
+  <rect x="24" y="108" width="340" height="546" rx="12" fill="url(#aliceGrad)" stroke="#0284c7" stroke-width="1.5"/>
+  <rect x="24" y="108" width="340" height="36" rx="12" fill="#0c2840"/>
+  <rect x="24" y="132" width="340" height="12" fill="#0c2840"/>
+  <circle cx="44" cy="126" r="5" fill="#38bdf8"/>
+  <text x="58" y="131" font-size="13" class="label" fill="#38bdf8">ALICE — PYTHON CLI CLIENT (TRUSTED)</text>
+
+  <!-- Alice Box 1: Identity & Local Vault -->
+  <rect x="40" y="158" width="308" height="92" rx="8" fill="#0f172a" stroke="#1e3a5f" stroke-width="1.1"/>
+  <text x="54" y="178" font-size="11.5" class="label">1. Identity &amp; Key Material (Local Only)</text>
+  <text x="54" y="198" font-size="11" class="mono-cyan">IK_A  : Ed25519 (Sign / Identity)</text>
+  <text x="54" y="216" font-size="11" class="mono-cyan">EK_A  : X25519  (Ephemeral DH)</text>
+  <text x="54" y="236" font-size="10.5" class="muted">Private keys locked via Argon2id / RAM-only</text>
+
+  <!-- Down Arrow Alice 1->2 -->
+  <line x1="194" y1="250" x2="194" y2="270" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrowCyan)"/>
+
+  <!-- Alice Box 2: Key Exchange -->
+  <rect x="40" y="274" width="308" height="98" rx="8" fill="#0f172a" stroke="#1e3a5f" stroke-width="1.1"/>
+  <text x="54" y="294" font-size="11.5" class="label">2. X25519 ECDHE &amp; Key Derivation</text>
+  <text x="54" y="314" font-size="10.8" class="mono">Verify Ed25519 Sig(IK_B, SPK_B)</text>
+  <text x="54" y="332" font-size="10.8" class="mono-purple">SS = X25519(EK_A_priv, SPK_B_pub)</text>
+  <text x="54" y="350" font-size="10.8" class="mono-purple">RK, CK_0 = HKDF-SHA256(SS, salt)</text>
+  <text x="54" y="365" font-size="10" class="muted">Shared Secret never crosses the wire</text>
+
+  <!-- Down Arrow Alice 2->3 -->
+  <line x1="194" y1="372" x2="194" y2="392" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#arrowPurple)"/>
+
+  <!-- Alice Box 3: Ratchet & AEAD -->
+  <rect x="40" y="396" width="308" height="122" rx="8" fill="#0f172a" stroke="#5b21b6" stroke-width="1.2"/>
+  <text x="54" y="416" font-size="11.5" class="label">3. Per-Message Ratchet + AEAD Encrypt</text>
+  <text x="54" y="436" font-size="10.8" class="mono-purple">CK_{n+1}, MK_n = KDF_CK(CK_n)</text>
+  <text x="54" y="454" font-size="10.8" class="mono-cyan">CT, Tag = ChaCha20-Poly1305(</text>
+  <text x="64" y="470" font-size="10.5" class="mono">key=MK_n, nonce=N_n, PT, AAD)</text>
+  <text x="54" y="490" font-size="10.5" class="mono-red">wipe(MK_n)  # Forward Secrecy!</text>
+  <text x="54" y="508" font-size="10" class="muted">AAD binds sender, target, counter, ratchet_pub</text>
+
+  <!-- Down Arrow Alice 3->4 -->
+  <line x1="194" y1="518" x2="194" y2="536" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#arrowAmber)"/>
+
+  <!-- Alice Box 4: Plaintext -> Ciphertext -->
+  <rect x="40" y="540" width="308" height="98" rx="8" fill="#0b1322" stroke="#334155" stroke-width="1.1"/>
+  <text x="54" y="560" font-size="11" class="label">Terminal Input  →  Wire Frame</text>
+  <rect x="52" y="570" width="284" height="24" rx="4" fill="#082f49"/>
+  <text x="62" y="586" font-size="11" class="mono-cyan">&gt; msg: "ketemu jam 7 di lab TKJ"</text>
+  <rect x="52" y="602" width="284" height="26" rx="4" fill="#291d0e" stroke="#92400e" stroke-width="0.9"/>
+  <text x="62" y="619" font-size="10.5" class="mono-amber">TX: {AAD, N_n, CT=7c1e9b.., Tag=a4d2}</text>
+
+  <!-- ==================== COLUMN 2: UNTRUSTED RELAY ==================== -->
+  <rect x="414" y="108" width="372" height="546" rx="12" fill="url(#relayGrad)" stroke="#e11d48" stroke-width="1.6" stroke-dasharray="7 4"/>
+  <rect x="414" y="108" width="372" height="36" rx="12" fill="#3b121e"/>
+  <rect x="414" y="132" width="372" height="12" fill="#3b121e"/>
+  <circle cx="434" cy="126" r="5" fill="#fb7185"/>
+  <text x="448" y="131" font-size="13" class="label" fill="#fda4af">UNTRUSTED NETWORK &amp; ZERO-KNOWLEDGE RELAY</text>
+
+  <!-- Relay Box 1: Transport Security -->
+  <rect x="430" y="158" width="340" height="72" rx="8" fill="#18121b" stroke="#92400e" stroke-width="1.1"/>
+  <text x="444" y="178" font-size="11.5" class="label" fill="#fbbf24">Transport Layer: TLS 1.3 (or Noise Protocol)</text>
+  <text x="444" y="198" font-size="10.8" class="body">Enkripsi koneksi TCP antara Client &amp; Relay.</text>
+  <text x="444" y="216" font-size="10.5" class="muted">ISP / Wi-Fi LAN / Wireshark hanya lihat TLS record acak.</text>
+
+  <!-- Relay Box 2: Zero-Knowledge Server -->
+  <rect x="430" y="246" width="340" height="180" rx="8" fill="#17121b" stroke="#b45309" stroke-width="1.3"/>
+  <text x="444" y="268" font-size="12" class="label">Python asyncio Relay Server (Blind Router)</text>
+  <text x="444" y="287" font-size="10.5" class="muted">Fungsi: Public Key Directory + Route/Queue Ciphertext</text>
+
+  <!-- What Relay Sees Code Block -->
+  <rect x="444" y="298" width="312" height="84" rx="6" fill="#0d0b10" stroke="#3f3f46" stroke-width="1"/>
+  <text x="454" y="315" font-size="10.5" class="mono-amber">{"to":"bob_id", "from":"alice_id",</text>
+  <text x="454" y="331" font-size="10.5" class="mono-amber"> "n": 42, "ratchet_pub": "9f3a...",</text>
+  <text x="454" y="347" font-size="10.5" class="mono-amber"> "ct": "7c1e9b40f8aa21...",</text>
+  <text x="454" y="363" font-size="10.5" class="mono-amber"> "tag": "a4d2c9107b6e..."}</text>
+  <text x="454" y="377" font-size="9.8" class="muted"># Blind store-and-forward if Bob is offline</text>
+
+  <!-- Zero-knowledge stamp -->
+  <rect x="444" y="392" width="312" height="24" rx="5" fill="#4c0519" stroke="#e11d48" stroke-width="1"/>
+  <text x="600" y="408" text-anchor="middle" font-size="10.5" class="mono-red">ZERO ACCESS: NO PRIVATE KEYS • NO PLAINTEXT</text>
+
+  <!-- Relay Box 3: Attacker / Wireshark Threat Model -->
+  <rect x="430" y="444" width="340" height="194" rx="8" fill="#1c0f15" stroke="#be123c" stroke-width="1.2"/>
+  <text x="444" y="466" font-size="12" class="label" fill="#fda4af">Threat Model: Jika Attacker / Server Jahat?</text>
+
+  <text x="444" y="490" font-size="11" class="mono-red">[1] Wireshark / LAN Sniffer</text>
+  <text x="454" y="506" font-size="10.5" class="body">Tertahan 2 lapis: TLS 1.3 + E2EE ChaCha20.</text>
+
+  <text x="444" y="530" font-size="11" class="mono-red">[2] Server Dihack / Tamper / Replay</text>
+  <text x="454" y="546" font-size="10.5" class="body">Ubah 1 bit / replay paket → Poly1305 Tag &amp;</text>
+  <text x="454" y="561" font-size="10.5" class="body">counter check langsung DROP di sisi Bob.</text>
+
+  <text x="444" y="585" font-size="11" class="mono-red">[3] Active MITM (Server Tukar Public Key)</text>
+  <text x="454" y="601" font-size="10.5" class="body">Terdeteksi otomatis lewat Out-of-Band</text>
+  <text x="454" y="616" font-size="10.5" class="mono-green">Safety Number Mismatch → Session Abort!</text>
+
+  <!-- ==================== COLUMN 3: BOB (RECEIVER) ==================== -->
+  <rect x="836" y="108" width="340" height="546" rx="12" fill="url(#bobGrad)" stroke="#10b981" stroke-width="1.5"/>
+  <rect x="836" y="108" width="340" height="36" rx="12" fill="#093026"/>
+  <rect x="836" y="132" width="340" height="12" fill="#093026"/>
+  <circle cx="856" cy="126" r="5" fill="#34d399"/>
+  <text x="870" y="131" font-size="13" class="label" fill="#34d399">BOB — PYTHON CLI CLIENT (TRUSTED)</text>
+
+  <!-- Bob Box 1: Identity & PreKey -->
+  <rect x="852" y="158" width="308" height="92" rx="8" fill="#0f172a" stroke="#115e59" stroke-width="1.1"/>
+  <text x="866" y="178" font-size="11.5" class="label">1. Identity &amp; Signed PreKey (Local)</text>
+  <text x="866" y="198" font-size="11" class="mono-green">IK_B  : Ed25519 (Sign / Identity)</text>
+  <text x="866" y="216" font-size="11" class="mono-green">SPK_B : X25519  (Signed by IK_B)</text>
+  <text x="866" y="236" font-size="10.5" class="muted">Publishes only Public Bundle to Relay</text>
+
+  <!-- Down Arrow Bob 1->2 -->
+  <line x1="1006" y1="250" x2="1006" y2="270" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrowGreen)"/>
+
+  <!-- Bob Box 2: Verify Auth Tag & Anti-Replay -->
+  <rect x="852" y="274" width="308" height="98" rx="8" fill="#0f172a" stroke="#115e59" stroke-width="1.1"/>
+  <text x="866" y="294" font-size="11.5" class="label">4. Integrity &amp; Anti-Replay Gate</text>
+  <text x="866" y="314" font-size="10.8" class="mono-green">Check counter: n &gt; last_seen_n</text>
+  <text x="866" y="332" font-size="10.8" class="mono">Verify Poly1305 Tag(CT, AAD)</text>
+  <text x="866" y="350" font-size="10.8" class="mono-red">If invalid → Drop &amp; Alert Tamper!</text>
+  <text x="866" y="365" font-size="10" class="muted">Prevents injection, modification &amp; replay</text>
+
+  <!-- Down Arrow Bob 2->3 -->
+  <line x1="1006" y1="372" x2="1006" y2="392" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#arrowPurple)"/>
+
+  <!-- Bob Box 3: Ratchet & Decrypt -->
+  <rect x="852" y="396" width="308" height="122" rx="8" fill="#0f172a" stroke="#5b21b6" stroke-width="1.2"/>
+  <text x="866" y="416" font-size="11.5" class="label">5. Sync Ratchet &amp; AEAD Decrypt</text>
+  <text x="866" y="436" font-size="10.8" class="mono-purple">SS = X25519(SPK_B_priv, EK_A_pub)</text>
+  <text x="866" y="454" font-size="10.8" class="mono-purple">CK_{n+1}, MK_n = KDF_CK(CK_n)</text>
+  <text x="866" y="472" font-size="10.8" class="mono-green">PT = ChaCha20-Poly1305.open(...)</text>
+  <text x="866" y="492" font-size="10.5" class="mono-red">wipe(MK_n)  # Old msgs stay safe</text>
+  <text x="866" y="509" font-size="10" class="muted">DH Ratchet rotates keys on Bob's reply</text>
+
+  <!-- Down Arrow Bob 3->4 -->
+  <line x1="1006" y1="518" x2="1006" y2="536" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrowGreen)"/>
+
+  <!-- Bob Box 4: Terminal TUI + Local Storage -->
+  <rect x="852" y="540" width="308" height="98" rx="8" fill="#091b18" stroke="#059669" stroke-width="1.1"/>
+  <text x="866" y="560" font-size="11" class="label">Terminal TUI Render &amp; Vault</text>
+  <rect x="864" y="570" width="284" height="26" rx="4" fill="#064e3b"/>
+  <text x="874" y="587" font-size="10.8" class="mono-green">Alice [✓ E2EE]: "ketemu jam 7 di lab TKJ"</text>
+  <text x="866" y="614" font-size="10.5" class="body">Storage: Encrypted SQLite (Argon2id)</text>
+  <text x="866" y="629" font-size="10" class="muted">atau --ephemeral (RAM-only / burn-after-read)</text>
+
+  <!-- ==================== INTER-COLUMN ARROWS ==================== -->
+  <!-- Arrow 1: Public Key Exchange (top lane) -->
+  <line x1="364" y1="194" x2="410" y2="194" stroke="#38bdf8" stroke-width="2" stroke-dasharray="4 3" marker-start="url(#arrowCyan)" marker-end="url(#arrowCyan)"/>
+  <line x1="790" y1="194" x2="834" y2="194" stroke="#34d399" stroke-width="2" stroke-dasharray="4 3" marker-start="url(#arrowGreen)" marker-end="url(#arrowGreen)"/>
+  <text x="389" y="185" text-anchor="middle" font-size="9.5" class="mono-cyan">Pub</text>
+  <text x="811" y="185" text-anchor="middle" font-size="9.5" class="mono-green">Pub</text>
+
+  <!-- Arrow 2: Encrypted Ciphertext Frame (middle lane) -->
+  <line x1="364" y1="336" x2="410" y2="336" stroke="#f59e0b" stroke-width="2.6" marker-end="url(#arrowAmber)"/>
+  <line x1="790" y1="336" x2="834" y2="336" stroke="#f59e0b" stroke-width="2.6" marker-end="url(#arrowAmber)"/>
+  <text x="388" y="325" text-anchor="middle" font-size="9.5" class="mono-amber">CT</text>
+  <text x="811" y="325" text-anchor="middle" font-size="9.5" class="mono-amber">CT</text>
+
+  <!-- ==================== OUT-OF-BAND SAFETY NUMBER BAND ==================== -->
+  <path d="M 194 654 L 194 692 L 1006 692 L 1006 654" fill="none" stroke="#10b981" stroke-width="2" stroke-dasharray="6 4" marker-start="url(#arrowGreen)" marker-end="url(#arrowGreen)"/>
+  <rect x="330" y="675" width="540" height="32" rx="16" fill="#06281e" stroke="#10b981" stroke-width="1.3"/>
+  <text x="600" y="695" text-anchor="middle" font-size="11.5" class="mono-green">OUT-OF-BAND VERIFY: SHA-256(sort(IK_A, IK_B)) = 4829-1034-9912  (Bypass Relay • Anti-MITM)</text>
+
+  <!-- ==================== BOTTOM WIRE PACKET FORMAT ==================== -->
+  <rect x="24" y="726" width="1152" height="106" rx="10" fill="#0d1420" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="44" y="749" font-size="12" class="label">WIRE PACKET STRUCTURE (Inside TLS 1.3 Stream)</text>
+  <text x="1156" y="749" text-anchor="end" font-size="10.5" class="muted">Authenticated (AAD) + Encrypted Payload + MAC Tag</text>
+
+  <!-- Packet Segment 1: Len -->
+  <rect x="44" y="762" width="110" height="40" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+  <text x="99" y="780" text-anchor="middle" font-size="11" class="mono">4B Length</text>
+  <text x="99" y="795" text-anchor="middle" font-size="9.5" class="muted">Framing</text>
+
+  <!-- Packet Segment 2: AAD Header -->
+  <rect x="160" y="762" width="330" height="40" rx="5" fill="#172554" stroke="#3b82f6" stroke-width="1.1"/>
+  <text x="325" y="780" text-anchor="middle" font-size="11" class="mono-cyan">Header / AAD (Authenticated, Plain Routing)</text>
+  <text x="325" y="795" text-anchor="middle" font-size="9.5" class="muted">version | from | to | msg_counter | ratchet_pub (32B)</text>
+
+  <!-- Packet Segment 3: Nonce -->
+  <rect x="496" y="762" width="136" height="40" rx="5" fill="#2e1065" stroke="#8b5cf6" stroke-width="1.1"/>
+  <text x="564" y="780" text-anchor="middle" font-size="11" class="mono-purple">12B Nonce</text>
+  <text x="564" y="795" text-anchor="middle" font-size="9.5" class="muted">Unique per MsgKey</text>
+
+  <!-- Packet Segment 4: Ciphertext -->
+  <rect x="638" y="762" width="340" height="40" rx="5" fill="#451a03" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="808" y="780" text-anchor="middle" font-size="11" class="mono-amber">Ciphertext (ChaCha20 Encrypted Payload)</text>
+  <text x="808" y="795" text-anchor="middle" font-size="9.5" class="muted">Padded plaintext + timestamp + optional encrypted file chunk</text>
+
+  <!-- Packet Segment 5: Poly1305 Tag -->
+  <rect x="984" y="762" width="172" height="40" rx="5" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+  <text x="1070" y="780" text-anchor="middle" font-size="11" class="mono-green">16B Poly1305 Tag</text>
+  <text x="1070" y="795" text-anchor="middle" font-size="9.5" class="muted">128-bit Integrity MAC</text>
+
+  <!-- Footer Bracket Legend -->
+  <text x="44" y="821" font-size="10" class="muted">Blue = Tamper-protected via AEAD AAD   |   Amber = Confidential (zero-knowledge to Relay)   |   Green = Cryptographic Integrity Check</text>
+</svg>

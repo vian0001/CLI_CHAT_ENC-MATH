@@ -1,0 +1,193 @@
+"""Interactive Login / Register (1 Device = 1 Account + Single-Use Invite) Launcher."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import json
+import os
+import sys
+from pathlib import Path
+
+from cipherchat.client_core import CipherChatClient, ClientError, SecurityAlertError
+from cipherchat.crypto import format_fingerprint
+from cipherchat.protocol import ProtocolError, normalize_invite_code, normalize_username
+from cipherchat.tui import CipherChatTUI
+from cipherchat.vault import LocalVault, VaultError
+
+
+def _load_default_config() -> dict:
+    cfg_path = Path(__file__).resolve().parent / "client_config.json"
+    if cfg_path.exists():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def parse_args() -> argparse.Namespace:
+    cfg = _load_default_config()
+    default_host = os.environ.get("CIPHERCHAT_HOST") or str(cfg.get("host", "127.0.0.1"))
+    default_port = int(os.environ.get("CIPHERCHAT_PORT") or cfg.get("port", 8443))
+    default_pin = os.environ.get("CIPHERCHAT_TLS_PIN") or cfg.get("tls_pin")
+
+    parser = argparse.ArgumentParser(description="CipherChat — E2EE CLI Messenger")
+    parser.add_argument("--host", default=default_host, help=f"Relay host (default: {default_host})")
+    parser.add_argument("--port", type=int, default=default_port, help=f"Relay TLS port (default: {default_port})")
+    parser.add_argument(
+        "--vault-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent / "vaults",
+        help="Folder penyimpanan file vault terenkripsi lokal",
+    )
+    parser.add_argument(
+        "--tls-pin",
+        default=default_pin,
+        help="Optional SHA-256 TLS certificate fingerprint untuk pinning ketat",
+    )
+    parser.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Mode RAM-only: jangan simpan history chat ke disk",
+    )
+    return parser.parse_args()
+
+
+def _list_local_vaults(vault_dir: Path) -> list[str]:
+    if not vault_dir.exists():
+        return []
+    return sorted(p.stem for p in vault_dir.glob("*.vault"))
+
+
+async def _connect_and_auth(
+    *,
+    mode: str,
+    vault: LocalVault,
+    host: str,
+    port: int,
+    tls_pin: str | None,
+    invite_code: str = "",
+) -> CipherChatClient:
+    client = CipherChatClient(vault=vault, host=host, port=port, tls_pin=tls_pin)
+    try:
+        fp = await client.connect()
+        print(f"[TLS] Terhubung ({client.connected_tls_version}) | Pin: {format_fingerprint(fp)[:35]}...")
+        if mode == "register":
+            await client.register(invite_code=invite_code)
+            print(f"[OK] Akun '@{vault.username}' terdaftar permanen (1 device lock aktif)!")
+        else:
+            await client.login()
+            print(f"[OK] Login Ed25519 challenge-response sukses sebagai '@{vault.username}'!")
+        return client
+    except Exception:
+        await client.close()
+        raise
+
+
+async def run_wizard(args: argparse.Namespace) -> None:
+    print("=" * 64)
+    print("  CIPHERCHAT — E2EE CLI MESSENGER (Ed25519 + Double Ratchet)")
+    print("=" * 64)
+    print(f"  Relay Target : tls://{args.host}:{args.port}")
+    print(f"  Vault Dir    : {args.vault_dir}")
+    print(f"  History Mode : {'EPHEMERAL (RAM-only)' if args.ephemeral else 'Argon2id Encrypted Vault'}")
+
+    existing = _list_local_vaults(args.vault_dir)
+    if existing:
+        print(f"  Device Vault : @{existing[0]} (terkunci 1 device = 1 akun)")
+    print("-" * 64)
+    print("  [1] Login    (buka vault lokal + Ed25519 Challenge-Response)")
+    if existing:
+        print("  [2] Register (TERKUNCI — device ini sudah memiliki akun)")
+    else:
+        print("  [2] Register (1x per device — wajib Kode Invite dari admin)")
+    print("-" * 64)
+
+    choice = input("Pilih [1/2]: ").strip()
+    if choice not in ("1", "2"):
+        print("[!] Pilihan tidak valid.")
+        return
+
+    if choice == "2" and existing:
+        print(
+            f"[!] Device ini sudah terdaftar atas akun '@{existing[0]}'.\n"
+            "    Kebijakan server & client: maksimal 1 akun per device. Pilih [1] Login."
+        )
+        return
+
+    if choice == "1" and len(existing) == 1:
+        raw_user = input(f"Username [Enter = {existing[0]}]: ").strip() or existing[0]
+    else:
+        raw_user = input("Username (3-24 char, a-z 0-9 _ . -): ").strip()
+
+    try:
+        username = normalize_username(raw_user)
+    except ProtocolError as exc:
+        print(f"[!] {exc}")
+        return
+
+    vault_path = args.vault_dir / f"{username}.vault"
+    created_temp_vault = False
+    invite_code = ""
+
+    try:
+        if choice == "2":
+            raw_inv = input("Kode Invite (1x pakai, contoh INV-A1B2-C3D4-E5F6): ").strip()
+            invite_code = normalize_invite_code(raw_inv)
+            pw1 = getpass.getpass("Buat passphrase vault lokal (min 6 char, tidak dikirim ke server): ")
+            pw2 = getpass.getpass("Ulangi passphrase lokal: ")
+            if pw1 != pw2:
+                print("[!] Passphrase tidak cocok.")
+                return
+            print("[KDF] Generating Ed25519 + X25519 keypair & encrypting Argon2id vault...")
+            vault = LocalVault.create_new(
+                path=vault_path,
+                username=username,
+                passphrase=pw1,
+                ephemeral=args.ephemeral,
+            )
+            created_temp_vault = True
+            mode = "register"
+        else:
+            if not vault_path.exists():
+                print(
+                    f"[!] Vault lokal '{vault_path}' tidak ditemukan.\n"
+                    "    (Server zero-knowledge tidak menyimpan private key; gunakan file .vault asli.)"
+                )
+                return
+            pw = getpass.getpass("Passphrase vault lokal: ")
+            print("[KDF] Unlocking Argon2id vault locally...")
+            vault = LocalVault.open(path=vault_path, passphrase=pw, ephemeral=args.ephemeral)
+            mode = "login"
+
+        client = await _connect_and_auth(
+            mode=mode,
+            vault=vault,
+            host=args.host,
+            port=args.port,
+            tls_pin=args.tls_pin,
+            invite_code=invite_code,
+        )
+    except (ProtocolError, VaultError, ClientError, SecurityAlertError, OSError) as exc:
+        print(f"\n[ERROR] {exc}")
+        if created_temp_vault and vault_path.exists():
+            vault_path.unlink(missing_ok=True)
+            print("[CLEANUP] Vault lokal sementara dihapus karena registrasi ditolak server.")
+        return
+
+    app = CipherChatTUI(client)
+    try:
+        await app.run_async()
+    finally:
+        await client.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(run_wizard(parse_args()))
+    except KeyboardInterrupt:
+        sys.exit(0)

@@ -1,0 +1,10 @@
+{
+  "name": "cipherchat-relay",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "CipherChat Zero-Knowledge TLS 1.3 Relay Server (1x Register Lock)",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

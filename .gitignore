@@ -1,0 +1,30 @@
+# Virtual environments
+.venv/
+.venv-linux/
+venv/
+__pycache__/
+*.py[cod]
+
+# Private keys, encrypted vaults, server certificates & databases (NEVER COMMIT!)
+vaults/
+*.vault
+*.vault.tmp
+server_data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.pem
+*.key
+relay_store.json
+
+# Private server endpoint config (commit client_config.example.json only)
+client_config.json
+
+# Build & deploy archives
+*.zip
+dist/
+build/
+*.spec
+.DS_Store
+Thumbs.db

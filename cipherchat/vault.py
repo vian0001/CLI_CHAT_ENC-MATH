@@ -1,0 +1,308 @@
+"""Encrypted Local Vault for CipherChat (Argon2id + ChaCha20-Poly1305).
+
+Stores:
+- Local Ed25519 identity keypair + X25519 signed prekey pair (never leaves device)
+- TOFU pinned peer public keys + verification state + Safety Numbers
+- Persistent Double Ratchet session state per peer
+- Encrypted chat history (omitted completely when ephemeral mode is active)
+- Pinned TLS fingerprints for relay servers (anti-TLS-MITM)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+from .crypto import (
+    RatchetSession,
+    b64d,
+    b64e,
+    ed25519_generate,
+    ed25519_sign,
+    spk_sign_payload,
+    x25519_generate,
+)
+from .protocol import canonical_json_bytes
+
+try:
+    from argon2.low_level import Type as Argon2Type
+    from argon2.low_level import hash_secret_raw as argon2_hash_raw
+
+    HAS_ARGON2 = True
+except ImportError:
+    HAS_ARGON2 = False
+
+VAULT_VERSION = 1
+ARGON2_TIME_COST = 3
+ARGON2_MEMORY_KIB = 65536  # 64 MiB memory-hard KDF
+ARGON2_PARALLELISM = 4
+
+
+class VaultError(Exception):
+    """Raised when vault unlock fails (wrong passphrase or corrupted file)."""
+
+
+def _derive_vault_key(passphrase: str, salt: bytes, params: dict[str, Any]) -> bytes:
+    kdf = params.get("kdf", "argon2id")
+    secret = passphrase.encode("utf-8")
+    if kdf == "argon2id":
+        if not HAS_ARGON2:
+            raise VaultError("argon2-cffi tidak terpasang untuk membuka vault Argon2id.")
+        return argon2_hash_raw(
+            secret=secret,
+            salt=salt,
+            time_cost=int(params["t"]),
+            memory_cost=int(params["m"]),
+            parallelism=int(params["p"]),
+            hash_len=32,
+            type=Argon2Type.ID,
+        )
+    if kdf == "scrypt":
+        return hashlib.scrypt(
+            secret,
+            salt=salt,
+            n=int(params["n"]),
+            r=int(params["r"]),
+            p=int(params["p"]),
+            dklen=32,
+        )
+    raise VaultError(f"Unsupported vault KDF: {kdf}")
+
+
+class LocalVault:
+    """In-memory decrypted view of a user's encrypted `.vault` file."""
+
+    def __init__(
+        self,
+        *,
+        path: Path,
+        passphrase: str,
+        data: dict[str, Any],
+        ephemeral: bool = False,
+    ) -> None:
+        self.path = path
+        self._passphrase = passphrase
+        self.data = data
+        self.ephemeral = ephemeral
+
+    @property
+    def username(self) -> str:
+        return str(self.data["username"])
+
+    @property
+    def ik_priv(self) -> bytes:
+        return b64d(self.data["identity"]["ik_priv"])
+
+    @property
+    def ik_pub(self) -> bytes:
+        return b64d(self.data["identity"]["ik_pub"])
+
+    @property
+    def spk_priv(self) -> bytes:
+        return b64d(self.data["identity"]["spk_priv"])
+
+    @property
+    def spk_pub(self) -> bytes:
+        return b64d(self.data["identity"]["spk_pub"])
+
+    @property
+    def spk_sig(self) -> bytes:
+        return b64d(self.data["identity"]["spk_sig"])
+
+    @classmethod
+    def create_new(
+        cls,
+        *,
+        path: Path,
+        username: str,
+        passphrase: str,
+        ephemeral: bool = False,
+    ) -> "LocalVault":
+        if path.exists():
+            raise VaultError(f"Vault lokal untuk '{username}' sudah ada di {path}.")
+        if len(passphrase) < 6:
+            raise VaultError("Passphrase minimal 6 karakter.")
+
+        ik_priv, ik_pub = ed25519_generate()
+        spk_priv, spk_pub = x25519_generate()
+        spk_sig = ed25519_sign(ik_priv, spk_sign_payload(username, spk_pub))
+
+        data: dict[str, Any] = {
+            "username": username,
+            "created_at": time.time(),
+            "identity": {
+                "ik_priv": b64e(ik_priv),
+                "ik_pub": b64e(ik_pub),
+                "spk_priv": b64e(spk_priv),
+                "spk_pub": b64e(spk_pub),
+                "spk_sig": b64e(spk_sig),
+            },
+            "peers": {},      # peer -> {ik_pub, spk_pub, spk_sig, safety_number, verified}
+            "sessions": {},   # peer -> {"active": dict|None, "alt": {sid: dict}}
+            "history": {},    # peer -> [{from, text, ts, verified, offline}]
+            "tls_pins": {},   # "host:port" -> sha256_hex
+        }
+        vault = cls(path=path, passphrase=passphrase, data=data, ephemeral=ephemeral)
+        vault.save()
+        return vault
+
+    @classmethod
+    def open(cls, *, path: Path, passphrase: str, ephemeral: bool = False) -> "LocalVault":
+        if not path.exists():
+            raise VaultError(f"File vault tidak ditemukan: {path}")
+        try:
+            wrapper = json.loads(path.read_text(encoding="utf-8"))
+            header = wrapper["header"]
+            ct = b64d(wrapper["ciphertext"])
+            salt = b64d(header["salt"])
+            nonce = b64d(header["nonce"])
+            aad = canonical_json_bytes(header)
+        except Exception as exc:
+            raise VaultError("Format file vault rusak.") from exc
+
+        key = _derive_vault_key(passphrase, salt, header["kdf_params"])
+        try:
+            plaintext = ChaCha20Poly1305(key).decrypt(nonce, ct, aad)
+        except InvalidTag as exc:
+            raise VaultError("Passphrase salah atau file vault telah dimodifikasi!") from exc
+
+        data = json.loads(plaintext.decode("utf-8"))
+        return cls(path=path, passphrase=passphrase, data=data, ephemeral=ephemeral)
+
+    def save(self) -> None:
+        """Persist encrypted vault atomically. In ephemeral mode, strips chat history from disk."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        to_persist = self.data
+        if self.ephemeral:
+            # Never leak chat history to disk in ephemeral mode
+            to_persist = dict(self.data)
+            to_persist["history"] = {}
+
+        salt = os.urandom(16)
+        nonce = os.urandom(12)
+        if HAS_ARGON2:
+            kdf_params: dict[str, Any] = {
+                "kdf": "argon2id",
+                "t": ARGON2_TIME_COST,
+                "m": ARGON2_MEMORY_KIB,
+                "p": ARGON2_PARALLELISM,
+            }
+        else:
+            kdf_params = {"kdf": "scrypt", "n": 16384, "r": 8, "p": 1}
+
+        header = {
+            "v": VAULT_VERSION,
+            "username": self.username,
+            "salt": b64e(salt),
+            "nonce": b64e(nonce),
+            "kdf_params": kdf_params,
+        }
+        key = _derive_vault_key(self._passphrase, salt, kdf_params)
+        aad = canonical_json_bytes(header)
+        plaintext = json.dumps(to_persist, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ct = ChaCha20Poly1305(key).encrypt(nonce, plaintext, aad)
+
+        wrapper = {"header": header, "ciphertext": b64e(ct)}
+        tmp_path = self.path.with_suffix(".vault.tmp")
+        tmp_path.write_text(json.dumps(wrapper, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.path)
+
+    # ---- Peer TOFU Pins & Verification ----
+
+    def get_peer(self, peer: str) -> dict[str, Any] | None:
+        return self.data["peers"].get(peer)
+
+    def set_peer(self, peer: str, info: dict[str, Any]) -> None:
+        self.data["peers"][peer] = info
+        self.save()
+
+    def mark_peer_verified(self, peer: str, verified: bool = True) -> None:
+        if peer in self.data["peers"]:
+            self.data["peers"][peer]["verified"] = verified
+            self.save()
+
+    # ---- Double Ratchet Session Storage ----
+
+    def get_active_session(self, peer: str) -> RatchetSession | None:
+        entry = self.data["sessions"].get(peer)
+        if not entry or not entry.get("active"):
+            return None
+        return RatchetSession.from_dict(entry["active"])
+
+    def get_session_by_id(self, peer: str, sid: str) -> RatchetSession | None:
+        entry = self.data["sessions"].get(peer)
+        if not entry:
+            return None
+        active = entry.get("active")
+        if active and active.get("session_id") == sid:
+            return RatchetSession.from_dict(active)
+        alt = entry.get("alt", {}).get(sid)
+        if alt:
+            return RatchetSession.from_dict(alt)
+        return None
+
+    def save_session(self, peer: str, session: RatchetSession, *, make_active: bool = True) -> None:
+        entry = self.data["sessions"].setdefault(peer, {"active": None, "alt": {}})
+        sdict = session.to_dict()
+        if make_active:
+            prev = entry.get("active")
+            if prev and prev.get("session_id") != session.session_id:
+                entry.setdefault("alt", {})[prev["session_id"]] = prev
+            entry["active"] = sdict
+            entry.setdefault("alt", {}).pop(session.session_id, None)
+        else:
+            entry.setdefault("alt", {})[session.session_id] = sdict
+        # Bound alt sessions cleanly
+        alt_map = entry.setdefault("alt", {})
+        if len(alt_map) > 5:
+            oldest = next(iter(alt_map))
+            del alt_map[oldest]
+        self.save()
+
+    # ---- Encrypted History ----
+
+    def append_history(
+        self,
+        peer: str,
+        *,
+        sender: str,
+        text: str,
+        ts: float,
+        verified: bool,
+        offline: bool = False,
+    ) -> None:
+        bucket = self.data["history"].setdefault(peer, [])
+        bucket.append(
+            {
+                "from": sender,
+                "text": text,
+                "ts": ts,
+                "verified": verified,
+                "offline": offline,
+            }
+        )
+        if not self.ephemeral:
+            self.save()
+
+    def get_history(self, peer: str) -> list[dict[str, Any]]:
+        return list(self.data["history"].get(peer, []))
+
+    def wipe_history(self, peer: str) -> None:
+        self.data["history"][peer] = []
+        self.save()
+
+    # ---- TLS Server Pinning ----
+
+    def get_tls_pin(self, endpoint: str) -> str | None:
+        return self.data["tls_pins"].get(endpoint)
+
+    def set_tls_pin(self, endpoint: str, fp_hex: str) -> None:
+        self.data["tls_pins"][endpoint] = fp_hex.lower()
+        self.save()
